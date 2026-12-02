@@ -24,12 +24,19 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <fcntl.h>
 #include <syslog.h>
 #include <errno.h>
+#ifdef AERO_NOTDEF
+#include <linux/if.h>
+#endif
+#include <linux/if_tun.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <net/if.h>
@@ -238,6 +245,7 @@ static void parse_options(int argc, char **argv)
 	}
 }
 
+#ifdef AERO_USE_VETH
 /**
  * Creates OMNI interface. 
  **/
@@ -326,6 +334,77 @@ static void delete_omni_interface()
 	if (system ("ip link del dev omni0"))
 		return;
 }
+
+#else /* AERO_USE_VETH */
+static int create_omni_interface(aeroNode *current)
+{
+	aeroNodeInterface *interface = current->data;
+	char addrbuf[100], cmdbuf[200];
+	struct ifreq ifr;
+	int err;
+
+	/* Command line options override config file */
+	if (!memcmp((void *)&omni_mla, (void *)&omni_null, 16))
+	    omni_mla = interface->omniAddress;
+
+	if ((omni_fd = open("/dev/net/tun", O_RDWR)) < 0)
+		return 0;
+
+	memset(&ifr, 0, sizeof(ifr));
+
+	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+	strncpy(ifr.ifr_name, "omni0", IFNAMSIZ);
+
+	if ((err = ioctl(omni_fd, TUNSETIFF, (void *)&ifr)) < 0) {
+		close(omni_fd);
+		return 0;
+    	}
+
+	if (nodetype != AERO_NODETYPE_CLIENT) {
+	    if (system ("sysctl -w net.ipv6.conf.omni0.router_solicitations=0") < 0)
+		return 0;
+
+	    if (system ("sysctl -w net.ipv6.conf.omni0.forwarding=1") < 0)
+		return 0;
+	}
+
+	if (system ("sysctl -w net.ipv6.conf.omni0.dad_transmits=0") < 0)
+	    return 0;
+
+	if (system ("sysctl -w net.ipv6.conf.omni0.enhanced_dad=0") < 0)
+	    return 0;
+
+	if (!inet_ntop(AF_INET6, (void *)&omni_mla, addrbuf, 100))
+	    return 0;
+
+	sprintf(cmdbuf, "ip -6 addr add %s dev omni0", addrbuf);
+	if (system (cmdbuf))
+	    return 0;
+
+	if (system ("ip link set dev omni0 mtu 2048"))
+	    return 0;
+
+	if (system ("ip link set dev omni0 up"))
+	    return 0;
+
+	if (system ("ip -6 ro add 2001:30::/28 dev omni0") < 0)
+	    return 0;
+
+	if (system ("ip -6 ro add 2001:db8::/32 dev omni0") < 0)
+	    return 0;
+
+	return 1;
+}
+
+static void delete_omni_interface()
+{
+	if (system ("ip link set dev omni0 down"))
+		return;
+
+	if (system ("ip link del dev omni0"))
+		return;
+}
+#endif /* AERO_USE_VETH */
 
 static void write_pid_file()
 {
