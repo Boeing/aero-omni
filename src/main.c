@@ -245,97 +245,6 @@ static void parse_options(int argc, char **argv)
 	}
 }
 
-#ifdef AERO_USE_VETH
-/**
- * Creates OMNI interface. 
- **/
-static int create_omni_interface(aeroNode *current)
-{
-	aeroNodeInterface *interface = current->data;
-	char addrbuf[100], cmdbuf[200];
-
-	/* Command line options override config file */
-	if (!memcmp((void *)&omni_mla, (void *)&omni_null, 16))
-	    omni_mla = interface->omniAddress;
-
-	/*
-	 * aerod reads/writes via aero0
-	 * OS reads/writes via omni0
-	 */
-	if (system ("ip link add aero0 type veth peer name omni0"))
-	    return 0;
-
-	if (system ("ethtool --offload aero0 rx off tx off"))
-	    return 0;
-		
-	if (system ("ethtool --offload omni0 rx off tx off"))
-	    return 0;
-
-	if (system ("sysctl -w net.ipv6.conf.aero0.router_solicitations=0") < 0)
-	    return 0;
-
-	if (nodetype != AERO_NODETYPE_CLIENT) {
-	    if (system ("sysctl -w net.ipv6.conf.omni0.router_solicitations=0") < 0)
-		return 0;
-
-	    if (system ("sysctl -w net.ipv6.conf.omni0.forwarding=1") < 0)
-		return 0;
-	}
-
-	if (system ("sysctl -w net.ipv6.conf.omni0.dad_transmits=0") < 0)
-	    return 0;
-
-	if (system ("sysctl -w net.ipv6.conf.omni0.enhanced_dad=0") < 0)
-	    return 0;
-
-	if (!inet_ntop(AF_INET6, (void *)&omni_mla, addrbuf, 100))
-	    return 0;
-
-	sprintf(cmdbuf, "ip -6 addr add %s dev omni0", addrbuf);
-	if (system (cmdbuf))
-	    return 0;
-
-	if (system ("ip link set dev aero0 promisc on"))
-	    return 0;
-
-	if (system ("ip link set dev aero0 mtu 2048"))
-	    return 0;
-
-	if (system ("ip link set dev aero0 up"))
-	    return 0;
-
-	if (system ("ip link set dev omni0 mtu 2048"))
-	    return 0;
-
-	if (system ("ip link set dev omni0 up"))
-	    return 0;
-
-	if (system ("ip -6 ro add 2001:30::/28 dev omni0") < 0)
-	    return 0;
-
-	if (system ("ip -6 ro add 2001:db8::/32 dev omni0") < 0)
-	    return 0;
-
-	return 1;
-}
-
-/**
- * Sets OMNI interface DOWN and delete it.
- **/
-static void delete_omni_interface()
-{
-	if ((system ("ip link set dev aero0 down")) ||
-	    (system ("ip link set dev omni0 down")))
-		return;
-
-	if (system ("ip link del dev aero0"))
-		return;
-
-	if (system ("ip link del dev omni0"))
-		return;
-}
-
-#else /* AERO_USE_VETH */
 static int create_omni_interface(aeroNode *current)
 {
 	aeroNodeInterface *interface = current->data;
@@ -404,7 +313,6 @@ static void delete_omni_interface()
 	if (system ("ip link del dev omni0"))
 		return;
 }
-#endif /* AERO_USE_VETH */
 
 static void write_pid_file()
 {

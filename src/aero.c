@@ -89,12 +89,6 @@ uint32_t nbrID = 0;
 /* Potential Router List */
 struct aeroPRL *aeroRcacheByMOD[256];
 
-#ifdef AERO_USE_VETH
-/* local MAC addresses */
-uint8_t omni_mac[6];
-uint8_t aero_mac[6];
-#endif
-
 struct aeroIfSock {
     int ifIndex;
     int sockId;
@@ -127,7 +121,11 @@ struct rte_lpm6 *lpm6;
 /* Use offical AERO/OMNI UDP Port Number (IANA) */
 #define IPPORT_OMNI 8060
 
+#ifdef AERO_NOTYET
 #define MAXPKT 65535
+#else
+#define MAXPKT 2000
+#endif
 
 /*
  * This code has many examples of buffer manipulations in which the source
@@ -909,9 +907,6 @@ int aero_init_sockets(aeroNode *current)
     struct sockaddr_in sin;
     struct sockaddr_in6 sin6;
     struct epoll_event ev;
-#ifdef AERO_USE_VETH
-    struct ifreq ifr;
-#endif
     int epollfd, sockfd;
     int i = 0, index = 0;
     int on = 1;
@@ -928,61 +923,6 @@ int aero_init_sockets(aeroNode *current)
 	aeroIfSock[i].sockType = 0;
     }
 
-#ifdef AERO_USE_VETH
-    /* OMNI interface read/write */
-    sockfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    if (sockfd < 0)
-    {
-        syslog(LOG_ERR, "sock(0.2): sockfd invalid: %s", strerror(errno));
-        return -1;
-    }
-
-    /* OMNI interface local hwaddr */
-    memset(&ifr, 0, sizeof(ifr));
-    strcpy(ifr.ifr_name, "omni0");
-    if (!(ioctl(sockfd, SIOCGIFHWADDR, &ifr))) {
-	memcpy(omni_mac, ifr.ifr_addr.sa_data, ETH_ALEN);
-    } else {
-	syslog(LOG_ERR, "failed to fetch OMNI hwaddr");
-	return (-1);
-    }
-
-    /*
-     * AERO interface local hwaddr. Flip u/l bit to differentiate nbrs
-     * from aero interface. Pkts sent to this mac will be received due
-     * to promiscuous mode.
-     */
-    memset(&ifr, 0, sizeof(ifr));
-    strcpy(ifr.ifr_name, "aero0");
-    if (!(ioctl(sockfd, SIOCGIFHWADDR, &ifr))) {
-	memcpy(aero_mac, ifr.ifr_addr.sa_data, ETH_ALEN);
-	aero_mac[0] = aero_mac[0] ^ 0x2; /* do not change this */
-    } else {
-	syslog(LOG_ERR, "failed to fetch AERO hwaddr");
-	return (-1);
-    }
-
-    memset (&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_ifindex = if_nametoindex("aero0");
-
-    /* bind to aero0 interface */
-    if (bind (sockfd, (struct sockaddr *)&sll, sizeof (sll))) {
-	syslog(LOG_ERR, "sock(0.3): sockfd bind failed: %s", strerror(errno));
-	return -1;
-    }
-
-    ev.events = EPOLLIN;
-    ev.data.fd = index;
-    aeroIfSock[index].sockId = sockfd;
-    aeroIfSock[index].sockType = AERO_SOCK_OMNI;
-    aeroIfSock[index++].ifIndex = sll.sll_ifindex;
-    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
-	syslog(LOG_ERR, "sock(0.4): epoll_ctl fail: %s", strerror(errno));
-	return -1;
-    }
-#else /* AERO_USE_VETH */
-
     ev.events = EPOLLIN;
     ev.data.fd = index;
     aeroIfSock[index].sockId = omni_fd;
@@ -992,7 +932,6 @@ int aero_init_sockets(aeroNode *current)
 	syslog(LOG_ERR, "sock(0.4): epoll_ctl fail: %s", strerror(errno));
 	return -1;
     }
-#endif /* AERO_USE_VETH */
 
     /*
      * Netlink socket for receiving routing updates; interface state
@@ -1493,10 +1432,9 @@ void aero_dhcpv6_srvrep(struct aeroDHCPv6Msg *dhc,  uint16_t len,
 /*
  * Handle OMNI interface IPv6 ND messages.
  */
-int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
-		  struct ip6_hdr *ip6, struct icmp6_hdr *icmp6,
-		  struct sockaddr_in *lldst, struct in6_addr *omdst,
-		  struct aeroNCE **n)
+int aero_omni_nd (struct rte_mbuf *m, struct ip6_hdr *ip6,
+		  struct icmp6_hdr *icmp6, struct sockaddr_in *lldst,
+		  struct in6_addr *omdst, struct aeroNCE **n)
 {
 
     struct nd_neighbor_solicit *ns = NULL;
@@ -1547,11 +1485,7 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 	    memcpy (&ip6->ip6_src, &omni_mla, 16);
 
 	/* if unicast, check whether nbr already established */
-#ifdef AERO_USE_VETH
-	if (!(eh->ether_dhost[0] & 0x01)) {
-#else
 	if (!IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
-#endif
 
 	    nbr = aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
 	    /* nbr = aeroNcacheByMLA[omdst->s6_addr[15]]; */
@@ -1570,11 +1504,7 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 
 	/* Multicast or non-nbr -> send to target or default router */
 	/* dynamic discovery of Proxy/Server IPv4 needed */
-#ifdef AERO_USE_VETH
-	if ((eh->ether_dhost[0] & 0x01) || !nbr) {
-#else
 	if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst) || !nbr) {
-#endif
 
 	    if (ns && IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
 		memcpy (omdst, &ns->nd_ns_target, sizeof(*omdst));
@@ -1589,9 +1519,6 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 
 	/* If ns target is MANET nbr, return immediate NA */
 	if (ns && nbr && nbr->manet) {
-#ifdef AERO_USE_VETH
-	    uint8_t *llao;
-#endif
 	    const uint8_t flags_byte = 0x80 | 0x40 | 0x20;
     	    uint32_t flags_field = (uint32_t)flags_byte << 24;
 
@@ -1608,25 +1535,11 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 	    na = (struct nd_neighbor_advert *)icmp6;
 	    na->nd_na_flags_reserved = htonl(flags_field >> 0);
 
-#ifdef AERO_USE_VETH
-	    llao = (void *)(na + 1);
-	    llao[0] = ND_OPT_TARGET_LINKADDR;
-	    llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, 6);
-#endif
-
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
 	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
 				(void *)na, ntohs(ip6->ip6_plen));
 	    icmp6->icmp6_cksum = cs;
-
-#ifdef AERO_USE_VETH
-	    memcpy (eh->ether_shost, aero_mac, ETH_ALEN);
-	    memcpy (eh->ether_dhost, omni_mac, ETH_ALEN);
-	    eh->ether_type = htons(ETHERTYPE_IPV6);
-	    struct sockaddr_ll sll;
-#endif
 
 	    /* Send to OMNI interface */
 	    /* this needs a better way to determine b interface */
@@ -1638,20 +1551,10 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 	    if (!b)
 		return 0;
 
-#ifdef AERO_USE_VETH
-	    memset (&sll, 0, sizeof(sll));
-	    sll.sll_ifindex = b->ifIndex;
-	    sll.sll_halen = ETH_ALEN;
-	    memcpy (sll.sll_addr, omni_mac, ETH_ALEN);
-	    mslen = sizeof(*eh) + sizeof(*ip6) + ntohs(ip6->ip6_plen);
-
-	    sendto (b->sockId, (void *)eh, mslen, 0,
-		(struct sockaddr *)&sll, sizeof(sll));
-#else /* AERO_USE_VETH */
 	    mslen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
 	    if (write (b->sockId, (void *)ip6, mslen) < 0)
-		syslog(LOG_INFO, "bad write (1)");
-#endif /* AERO_USE_VETH */
+		syslog(LOG_INFO, "OMNI: bad write (1)");
+
 	    return 0; /* done with this ND message */
 	}
 
@@ -1800,11 +1703,7 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 
 	base = ((uint8_t *)(ip6 + 1) + ntohs(ip6->ip6_plen));
 	/* RA will be signed in aero_proxy_maint() */
-#ifdef AERO_USE_VETH
-	if (!(eh->ether_dhost[0] & 0x01)) {
-#else
 	if (!IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
-#endif
 
 	    /* unicast RA - locate NCE by MLA */
 	    nbr = aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
@@ -1820,9 +1719,7 @@ int aero_omni_nd (struct rte_mbuf *m, struct ether_header *eh,
 		memcpy (&ip6->ip6_src, &omni_mla, 16);
 
 	    memcpy (omdst, &nbr->ip6_mla, sizeof(*omdst));
-#ifdef AERO_USE_VETH
 	    memcpy (lldst, &nbr->lldst, sizeof(*lldst));
-#endif
 	    return 1;
 	}
 
@@ -1845,10 +1742,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
     struct aeroNCE *nbr2;
     struct omniTrail *tr;
     uint16_t tlen, xlen;
-#ifdef AERO_USE_VETH
-    uint16_t plen;
-    uint8_t *llao, *last;
-#endif
 
     *n = nbr;
 
@@ -1864,9 +1757,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
     }
 
     tlen = rte_pktmbuf_pkt_len(m);
-#ifdef AERO_USE_VETH
-    last = (uint8_t *)om6 + tlen;
-#endif
 
     if (tlen < sizeof(*tr))
 	return 0;
@@ -1971,10 +1861,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		    return 0;
 
 		memset (nbr, 0, sizeof(*nbr));
-
-#ifdef AERO_USE_VETH
-		memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
-#endif
 		nbr->prevMLA = (struct aeroNCE *)NULL;
 		nbr->nextMLA = nbr2 = *headMLA;
 		if (nbr2) nbr2->prevMLA = nbr;
@@ -1988,28 +1874,14 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->mfs = 1280;
 	    }
 
-#ifdef AERO_USE_VETH
-	    /* Make room, then insert SLLAO and include MAC (RFC4861) */
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_SOURCE_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif /* AERO_USE_VETH */
-
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
 	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
 				(void *)icmp6, ntohs(ip6->ip6_plen));
 	    icmp6->icmp6_cksum = cs;
 
-#ifdef AERO_USE_VETH
 	    /* Record most-recent llsrc */
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
-#endif
 
 	    *n = nbr;
 	    return 1;
@@ -2036,10 +1908,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		    return 0;
 
 		memset (nbr, 0, sizeof(*nbr));
-
-#ifdef AERO_USE_VETH
-		memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
-#endif
 		nbr->prevMLA = (struct aeroNCE *)NULL;
 		nbr->nextMLA = nbr2 = *headMLA;
 		if (nbr2) nbr2->prevMLA = nbr;
@@ -2058,18 +1926,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->index = nbrID++;
 		nbr->mfs = 1280;
 	    }
-
-	    /* Make room, then insert SLLAO and include MAC (RFC4861) */
-#ifdef AERO_USE_VETH
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_SOURCE_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif
 
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
@@ -2117,9 +1973,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 
 		memset (nbr, 0, sizeof(*nbr));
 
-#ifdef AERO_USE_VETH
-		memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
-#endif
 		nbr->prevMLA = (struct aeroNCE *)NULL;
 		nbr->nextMLA = nbr2 = *headMLA;
 		if (nbr2) nbr2->prevMLA = nbr;
@@ -2138,18 +1991,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->index = nbrID++;
 		nbr->mfs = 1280;
 	    }
-
-	    /* Make room, then insert TLLAO and include MAC (RFC4861) */
-#ifdef AERO_USE_VETH
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_TARGET_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif
 
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
@@ -2170,9 +2011,7 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    }
 
 	    /* Record most-recent llsrc */
-#ifdef AERO_USE_VETH
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
-#endif
 
 	    *n = nbr;
 	    return 1;
@@ -2194,10 +2033,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
     struct aeroNCE *nbr2;
     struct omniTrail *tr;
     uint16_t tlen, xlen;
-#ifdef AERO_USE_VETH
-    uint16_t plen;
-    uint8_t *llao, *last;
-#endif
 
     *n = nbr;
 
@@ -2214,9 +2049,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
     if ((tlen = rte_pktmbuf_pkt_len(m)) < sizeof(*tr))
 	return 0;
 
-#ifdef AERO_USE_VETH
-    last = (uint8_t *)om6 + tlen;
-#endif
     tlen -= sizeof(*tr);
 
     tr = (struct omniTrail *)((uint8_t *)om6 + tlen);
@@ -2339,28 +2171,13 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->mfs = 1280;
 	    }
 
-	    /* Make room, then insert SLLAO and include MAC (RFC4861) */
-#ifdef AERO_USE_VETH
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_SOURCE_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif
-
 	    /* calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
 	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
 				(void *)icmp6, ntohs(ip6->ip6_plen));
 	    icmp6->icmp6_cksum = cs;
 
-#ifdef AERO_USE_VETH
-	    memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
-#endif
 	    nbr->isClient = 1;
 	    *n = nbr;
 	    return 1;
@@ -2372,9 +2189,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	/* NS sent to proxy unicast - handle locally */
 	if (!(memcmp ((void *)&ip6->ip6_dst, (void *)&omni_mla, 16))) {
 	    struct aeroNCE **headMLA;
-#ifdef AERO_USE_VETH
-	    uint8_t *llao;
-#endif
 
 	    /* NS - locate NCE by source MLA address */
 	    /* NCE must have been established by prior RS/RA */
@@ -2387,18 +2201,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    if (!nbr)
 		return 0;
 
-	    /* Make room, then insert SLLAO and include MAC (RFC4861) */
-#ifdef AERO_USE_VETH
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_SOURCE_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif
-
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
 	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
@@ -2406,10 +2208,7 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    icmp6->icmp6_cksum = cs;
 
 	    /* Record most-recent llsrc */
-#ifdef AERO_USE_VETH
-	    memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
-#endif
 
 	    *n = nbr;
 	    return 1;
@@ -2432,14 +2231,11 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 				   (void *)&om6->ip6_src, 16)))
 		nbr = nbr->nextMLA;
 
-#ifdef AERO_USE_VETH
 	    if (nbr) {
 
 		/* Record most-recent llsrc */
-		memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
 		memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
 	    }
-#endif
 
 	    /* NS - locate target NCE by NS target address */
 	    struct nd_neighbor_solicit *ns =
@@ -2472,9 +2268,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	/* NA sent to proxy unicast - handle locally */
 	if (!(memcmp ((void *)&ip6->ip6_dst, (void *)&omni_mla, 16))) {
 	    struct aeroNCE **headMLA;
-#ifdef AERO_USE_VETH
-	    uint8_t *llao;
-#endif
 
 	    /* NA - locate NCE by source MLA address */
 	    /* NCE must have been established by prior RS/RA */
@@ -2487,18 +2280,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    if (!nbr)
 		return 0;
 
-	    /* Make room, then insert TLLAO and include MAC (RFC4861) */
-#ifdef AERO_USE_VETH
-	    plen = ntohs(ip6->ip6_plen);
-	    llao = (uint8_t *)(ip6 + 1) + plen;
-	    memmove ((llao + 8), llao, last - llao);
-	    llao[0] = ND_OPT_TARGET_LINKADDR; llao[1] = 1;
-	    memcpy(&llao[2], aero_mac, ETH_ALEN);
-	    plen += 8; ip6->ip6_plen = htons(plen);
-	    *om = (struct omniSubHdr *)(llao + 8);
-	    rte_pktmbuf_pkt_len(m) += 8;
-#endif
-
 	    /* XXX - calculate checksum and return to OMNI */
 	    icmp6->icmp6_cksum = 0;
 	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
@@ -2506,10 +2287,7 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    icmp6->icmp6_cksum = cs;
 
 	    /* Record most-recent llsrc */
-#ifdef AERO_USE_VETH
-	    memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
-#endif
 
 	    *n = nbr;
 	    return 1;
@@ -2532,14 +2310,11 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 				   (void *)&om6->ip6_src, 16)))
 		nbr = nbr->nextMLA;
 
-#ifdef AERO_USE_VETH
 	    if (nbr) {
 
 		/* Record most-recent llsrc */
-		memcpy(nbr->eth_addr, aero_mac, ETH_ALEN);
 		memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
 	    }
-#endif
 
 	    /* NA - locate NCE by NA destination address */
 	    if ((rte_lpm6_lookup(lpm6,
@@ -2623,10 +2398,6 @@ int aero_run_loop_client(int epollfd)
     socklen_t slen = sizeof(llsrc);
     struct itimerval new_timer;
     struct itimerval old_timer;
-#ifdef AERO_USE_VETH
-    struct sockaddr_ll sll;
-#endif
-    struct ether_header *eh;
     struct aeroNCE *nbr;
     struct ip6_hdr *ip6, *om6;
     struct in6_addr omdst;
@@ -2692,49 +2463,25 @@ int aero_run_loop_client(int epollfd)
 	    case AERO_SOCK_OMNI:
 
 		/* aerod side of OMNI interface in promiscuous mode */
-		if ((len = recv(a->sockId, pkt, MAXPKT, 0)) <= 0) {
+		if ((len = read(a->sockId, pkt, MAXPKT)) <= 0) {
 		    syslog (LOG_INFO, "aero_client: OMNI socket read fail");
 		    goto c_next;
 		}
 
 		rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) = len;
-#ifdef AERO_USE_VETH
-		eh = (struct ether_header *)pkt;
 
-		switch (ntohs(eh->ether_type)) {
-		case ETHERTYPE_IP:
-		    ip4 = (struct iphdr *)(pkt + sizeof(*eh));
-		    if (ip4->version != 4) {
-		        syslog(LOG_INFO, "aero_client: bad ip4 %d",
-				rte_pktmbuf_pkt_len(m));
-		    }
-
-		    /* handle ordinary IPv4 here */
-		    goto c_next;
-		    break;
-
-		case ETHERTYPE_IPV6:
-		    ip6 = (struct ip6_hdr *)(pkt + sizeof(*eh));
-		    if ((ip6->ip6_vfc >> 4) != 6) {
-		    	syslog(LOG_INFO, "aero_client: bad ip6 %d",
-				rte_pktmbuf_pkt_len(m));
-			goto c_next;
-		    }
-#else /* AERO_USE_VETH */
 		ip4 = (struct iphdr *)pkt;
 		if (ip4->version == 4) {
 		    /* handle ordinary IPv4 here */
 		    goto c_next;
 		}
 
-		eh = (struct ether_header *)NULL;
 		ip6 = (struct ip6_hdr *)pkt;
                 if ((ip6->ip6_vfc >> 4) != 6) {
                         syslog(LOG_INFO, "aero_client: bad ip6 %d",
                                 rte_pktmbuf_pkt_len(m));
                         goto c_next;
 		} else {
-#endif /* AERO_USE_VETH */
 
 		    /* Initialize lldst, omdst (both may change) */
 		    memcpy (&lldst, &omni_rv4, sizeof(lldst));
@@ -2752,7 +2499,7 @@ int aero_run_loop_client(int epollfd)
 
 			    ipv6nd = 1;
 
-			    if (!(aero_omni_nd (m, eh, ip6, icmp6,
+			    if (!(aero_omni_nd (m, ip6, icmp6,
 						&lldst, &omdst, &nbr))) {
 				goto c_next;
 			    }
@@ -2765,17 +2512,9 @@ int aero_run_loop_client(int epollfd)
 		    /* for unicast IPv6, locate NCE by MAC address */
 		    if (!ipv6nd) {
 
-
-			/* non-ND multicast - drop for now */
-#ifdef AERO_USE_VETH
-			if (eh->ether_dhost[0] & 0x01) {
-#else
-			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
-#endif
-			    syslog(LOG_INFO, "aero_client: non-nd multi %d",
-					rte_pktmbuf_pkt_len(m));
+			/* non-ND multicast (e.g., MLD) - drop for now */
+			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
 			    goto c_next;
-			}
 
 			if (!nbr) {
 			    nbr = aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
@@ -2788,16 +2527,8 @@ int aero_run_loop_client(int epollfd)
 			    memcpy (&lldst, &nbr->lldst, sizeof(lldst));
 		    }
 
-#ifdef AERO_USE_VETH
-		    /* OMNI encapsulation - replace eh with ipv6 */
-		    /* (adjusts rte_pktmbuf_pkt_len) */
-		    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
-			(uint16_t)(sizeof (*om6) - sizeof (*eh)));
-#else /* AERO_USE_VETH */
-		    /* No eh; just prepend the om6 hdr */
 		    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
 			(uint16_t)(sizeof (*om6)));
-#endif /* AERO_USE_VETH */
 
 		    if (!om6) {
 			syslog(LOG_INFO, "aero_client: om6 prepend failed");
@@ -2974,19 +2705,6 @@ int aero_run_loop_client(int epollfd)
 
 		    /* will free m */
 		    goto c_next;
-#ifdef AERO_USE_VETH
-		    break;
-
-		case ETHERTYPE_ARP:
-		    /* handle ARP here */
-		    goto c_next;
-		    break;
-
-		default:
-		    /* ETHERTYPE not recognized */
-		    goto c_next;
-		    break;
-#endif /* AERO_USE_VETH */
 		}
 
 		break;
@@ -3116,19 +2834,8 @@ int aero_run_loop_client(int epollfd)
 			goto c_next;
 		}
 
-#ifdef AERO_USE_VETH
-		/* OMNI decapsulation - replace ipv6 header with ether */
-		eh = (struct ether_header *)((void *)ip6 - sizeof(*eh));
-		rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
-		rte_pktmbuf_pkt_len(m) += sizeof (*eh);
-
-		memcpy (eh->ether_shost, aero_mac, ETH_ALEN);
-		memcpy (eh->ether_dhost, omni_mac, ETH_ALEN);
-		eh->ether_type = htons(ETHERTYPE_IPV6);
-#else /* AERO_USE_VETH */
 		/* OMNI decapsulation - remove ipv6 header */
 		rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
-#endif /* AERO_USE_VETH */
 
 		/* Send to OMNI interface */
 		/* this needs a better way to determine b interface */
@@ -3139,21 +2846,9 @@ int aero_run_loop_client(int epollfd)
 		if (!b)
 		    goto c_next;
 
-#ifdef AERO_USE_VETH
-		memset (&sll, 0, sizeof(sll));
-		sll.sll_ifindex = b->ifIndex;
-		sll.sll_halen = ETH_ALEN;
-		memcpy (sll.sll_addr, omni_mac, ETH_ALEN);
-
-		mslen = sizeof(*eh) + sizeof(*ip6) + ntohs(ip6->ip6_plen);
-
-		sendto (b->sockId, (void *)eh, mslen, 0,
-			(struct sockaddr *)&sll, sizeof(sll));
-#else /* AERO_USE_VETH */
 		mslen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
 		if (write (b->sockId, (void *)ip6, mslen) < 0)
-		    syslog(LOG_INFO, "bad write (2)");
-#endif /* AERO_USE_VETH */
+		    syslog(LOG_INFO, "OMNI: bad write (2)");
 
 		/* Post-process RA OMNI option; send DHCPv6 messages */
 		/* Ethernet; IPv6 header can mostly be reused */
@@ -3171,43 +2866,12 @@ int aero_run_loop_client(int epollfd)
 
 			switch (om->subType) {
 			case OMNI_SUBOPT_DHCPv6:
-#ifdef AERO_NOTYET
-			    /*
-			     * 01162025 - Currently, there is no DHCPv6
-			     * client process listening on the OMNI
-			     * interface, although there may be one in the
-			     * future. Process DHCPv6 results locally in
-			     * aero_dhcpv6_clirep() unless or until a
-			     * DHCPv6 Client process is added.
-			     */
-			    ip6->ip6_plen = htons(sizeof(*uh) + om->subLen);
-			    uh->len = ip6->ip6_plen;
-			    uh->check = 0;
-
-			    rte_pktmbuf_pkt_len(m) = sizeof(*eh) +
-				  sizeof(*ip6) + sizeof(*uh) + om->subLen;
-
-			    /* reset nxt before destructive memcpy */
-			    nxt += om->subLen * 8;
-
-			    memcpy((void *)(uh + 1), (void *)(om + 1),
-					((om->subLen * 8) - 2));
-
-	    		    uh->check = in_chksum(uh, &ip6->ip6_src,
-						&ip6->ip6_dst, ip6->ip6_plen,
-						IPPROTO_UDP);
-
-			    sendto (b->sockId, (void *)eh,
-					rte_pktmbuf_pkt_len(m), 0,
-					(struct sockaddr *)&sll, sizeof(sll));
-#else /* AERO_NOTYET */
 			    aero_dhcpv6_clirep((struct omniDHCPv6 *)om,
 						(om->subLen * 8));
 
 			    olen -= (om->subLen * 8);
 			    om = (struct omniSubHdr *)((uint8_t *)om +
 							(om->subLen * 8));
-#endif /* AERO_NOTYET */
 			    break;
 			default:
 			    olen -= (om->subLen * 8);
@@ -3358,8 +3022,8 @@ void aero_proxy_maint(int signum)
  */
 #endif
 		sendto (nbr->ra.sid, (void *)nbr->ra.om6,
-			rte_pktmbuf_pkt_len(nbr->ra.m), 0,
-			(struct sockaddr *)&nbr->lldst, sizeof(nbr->lldst));
+		  rte_pktmbuf_pkt_len(nbr->ra.m), 0,
+		  (struct sockaddr *)&nbr->lldst, sizeof(nbr->lldst));
 
 		/* release RA mbuf */
 		rte_pktmbuf_free(nbr->ra.m);
@@ -3378,10 +3042,6 @@ int aero_run_loop_proxy(int epollfd)
     struct itimerval new_timer;
     struct itimerval old_timer;
     struct in6_addr omdst;
-#ifdef AERO_USE_VETH
-    struct sockaddr_ll sll;
-#endif
-    struct ether_header *eh;
     struct aeroNCE *nbr, *nbr2;
     struct ip6_hdr *ip6, *om6;
     struct iphdr *ip4;
@@ -3443,49 +3103,25 @@ int aero_run_loop_proxy(int epollfd)
 	    case AERO_SOCK_OMNI:
 
 		/* aerod side of OMNI interface in promiscuous mode */
-		if ((len = recv(a->sockId, pkt, MAXPKT, 0)) <= 0) {
-		    syslog (LOG_INFO, "aero_proxy: recv failed");
+		if ((len = read(a->sockId, pkt, MAXPKT)) <= 0) {
+		    syslog (LOG_INFO, "aero_proxy: OMNI socket read fail");
 		    goto p_next;
 		}
 
 		rte_pktmbuf_pkt_len(m) = len;
-#ifdef AERO_USE_VETH
-		eh = (struct ether_header *)pkt;
 
-		switch (ntohs(eh->ether_type)) {
-		case ETHERTYPE_IP:
-		    ip4 = (struct iphdr *)(pkt + sizeof(*eh));
-		    if (ip4->version != 4) {
-			syslog(LOG_INFO, "aero_proxy: bad ip4 %d",
-				rte_pktmbuf_pkt_len(m));
-		    }
-
-		    /* handle ordinary IPv4 here */
-		    goto p_next;
-		    break;
-
-		case ETHERTYPE_IPV6:
-		    ip6 = (struct ip6_hdr *)(pkt + sizeof(*eh));
-		    if ((ip6->ip6_vfc >> 4) != 6) {
-			syslog(LOG_INFO, "aero_proxy: bad ip6 %d",
-				rte_pktmbuf_pkt_len(m));
-			goto p_next;
-		    }
-#else /* AERO_USE_VETH */
 		ip4 = (struct iphdr *)pkt;
 		if (ip4->version == 4) {
 		    /* handle ordinary IPv4 here */
 		    goto p_next;
 		}
 
-		eh = (struct ether_header *)NULL;
 		ip6 = (struct ip6_hdr *)pkt;
                 if ((ip6->ip6_vfc >> 4) != 6) {
-                        syslog(LOG_INFO, "aero_client: bad ip6 %d",
+                        syslog(LOG_INFO, "aero_proxy: bad ip6 %d",
                                 rte_pktmbuf_pkt_len(m));
                         goto p_next;
 		} else {
-#endif /* AERO_USE_VETH */
 
 		    ipv6nd = ipv6nd_ra = 0;
 
@@ -3496,7 +3132,7 @@ int aero_run_loop_proxy(int epollfd)
 			/* Handle IPv6ND here */
 			if ((icmp6->icmp6_type >= ND_ROUTER_SOLICIT) &&
 			    (icmp6->icmp6_type <= ND_REDIRECT)) {
-			    if (!(aero_omni_nd (m, eh, ip6, icmp6,
+			    if (!(aero_omni_nd (m, ip6, icmp6,
 						&lldst, &omdst, &nbr))) {
 				goto p_next;
 			    }
@@ -3509,11 +3145,9 @@ int aero_run_loop_proxy(int epollfd)
 		    /* for unicast IPv6, locate NCE by MAC address */
 		    if (!ipv6nd) {
 
-			/* non-ND multicast -> drop */
-			if (eh->ether_dhost[0] & 0x01) {
-		    	    syslog (LOG_INFO, "aero_proxy: non-nd multi");
+			/* non-ND multicast (e.g., MLD) - drop for now */
+			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
 			    goto p_next;
-			}
 
 			if (!nbr) {
 			    nbr = aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
@@ -3553,14 +3187,8 @@ int aero_run_loop_proxy(int epollfd)
                         memcpy (&lldst, &nbr->lldst, sizeof(lldst));
 		    }
 
-#ifdef AERO_USE_VETH
-		    /* OMNI encapsulation - replace ether header with ipv6 */
-		    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
-			(uint16_t)(sizeof (*om6) - sizeof (*eh)));
-#else /* AERO_USE_VETH */
 		    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
 			(uint16_t)(sizeof (*om6)));
-#endif /* AERO_USE_VETH */
 
 		    if (!om6) {
 		    	syslog (LOG_INFO, "aero_proxy: bad om6");
@@ -3624,19 +3252,6 @@ int aero_run_loop_proxy(int epollfd)
 		    sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m), 0,
 			    (struct sockaddr *)&lldst, sizeof(lldst));
 		    goto p_next;
-#ifdef AERO_USE_VETH
-		    break;
-
-		case ETHERTYPE_ARP:
-		    /* handle ARP here */
-		    goto p_next;
-		    break;
-
-		default:
-		    /* ETHERTYPE not recognized */
-		    goto p_next;
-		    break;
-#endif /* AERO_USE_VETH */
 		}
 
 		break;
@@ -3703,19 +3318,7 @@ int aero_run_loop_proxy(int epollfd)
 			    goto p_next;
 			}
 
-#ifdef AERO_USE_VETH
-			/* OMNI decaps - replace ipv6 hdr with eh */
-			eh = (struct ether_header *)((void *)ip6 - sizeof(*eh));
 			rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
-			rte_pktmbuf_pkt_len(m) += sizeof (*eh);
-
-			memcpy (eh->ether_shost, aero_mac, ETH_ALEN);
-			memcpy (eh->ether_dhost, omni_mac, ETH_ALEN);
-			eh->ether_type = htons(ETHERTYPE_IPV6);
-#else /* AERO_USE_VETH */
-			eh = (struct ether_header *)NULL;
-			rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
-#endif /* AERO_USE_VETH */
 
 			/* Send to OMNI interface */
 			i = 0;
@@ -3727,23 +3330,9 @@ int aero_run_loop_proxy(int epollfd)
 			    goto p_next;
 			}
 
-#ifdef AERO_USE_VETH
-			memset (&sll, 0, sizeof(sll));
-			sll.sll_ifindex = b->ifIndex;
-			sll.sll_halen = ETH_ALEN;
-			memcpy (sll.sll_addr, omni_mac, ETH_ALEN);
-
-			/* OMNI option not included */
-			ndlen = sizeof(*eh) + sizeof(*ip6) +
-				ntohs(ip6->ip6_plen);
-
-			sendto (b->sockId, (void *)eh, ndlen, 0,
-				(struct sockaddr *)&sll, sizeof(sll));
-#else /* AERO_USE_VETH */
 			ndlen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
 			if (write (b->sockId, (void *)ip6, ndlen) < 0)
-			    syslog(LOG_INFO, "bad write (3)");
-#endif /* AERO_USE_VETH */
+			    syslog(LOG_INFO, "OMNI: bad write (3)");
 
 			/* Post-process RS OMNI option; send DHCPv6 messages */
 			/* Ethernet; IPv6 header can mostly be reused */
@@ -3792,20 +3381,11 @@ int aero_run_loop_proxy(int epollfd)
  * IPv6 header into the L2 IP encapsulation header.
  */
 #endif
-#ifdef AERO_USE_VETH
-				    rte_pktmbuf_pkt_len(m) = sizeof(*eh) +
-				      sizeof(*ip6) + sizeof(*uh) + dlen;
-
-				    sendto (b->sockId, (void *)eh,
-					rte_pktmbuf_pkt_len(m), 0,
-					(struct sockaddr *)&sll, sizeof(sll));
-#else
 				    rte_pktmbuf_pkt_len(m) = sizeof(*ip6) +
 					sizeof(*uh) + dlen;
 				    if (write (b->sockId, (void *)ip6,
 					rte_pktmbuf_pkt_len(m)) < 0)
-					syslog(LOG_INFO, "bad write (4)");
-#endif
+					syslog(LOG_INFO, "OMNI: bad write (4)");
 				    break;
 				default:
 				    break;
