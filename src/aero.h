@@ -459,13 +459,13 @@ struct aeroNCE {
     struct aeroNCE *prevMLA;
     struct aeroNCE *nextIND;
     struct aeroNCE *prevIND;
-    struct in6_addr ip6_nbr;
     struct in6_addr ip6_mla;
     struct in6_addr ip6_gua;
     struct sockaddr_in lldst;
     uint8_t eth_addr[ETH_ALEN];
     struct omniIfAttr *ifa[10];
     struct aeroPendRA ra;
+    struct rte_mbuf *m;
     uint32_t ident;
     uint32_t index;
     uint32_t mfs;

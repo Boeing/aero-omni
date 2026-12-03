@@ -636,7 +636,6 @@ void aero_parse_route(struct nlmsghdr *nlh, uint32_t new)
     if (nbr2) nbr2->prevIND = nbr;
     *headIND = nbr;
 
-    memcpy (&nbr->ip6_nbr, &mla, 16);
     memcpy (&nbr->ip6_gua, &mla, 16);
     memcpy (&nbr->ip6_mla, &mla, 16);
     nbr->ident = (uint32_t)rand();
@@ -1430,6 +1429,161 @@ void aero_dhcpv6_srvrep(struct aeroDHCPv6Msg *dhc,  uint16_t len,
 }
 
 /*
+ * Send an NS based on unicast IPv6 
+ */
+int aero_omni_send_ns (struct rte_mbuf *m6, struct sockaddr_in *lldst,
+		       struct in6_addr *omdst)
+{
+
+    struct nd_neighbor_solicit *ns;
+    struct omniTrail *tr;
+    struct omniSubHdr *om;
+    uint16_t olen, slen;
+    uint8_t *base;
+    struct ip6_hdr *ip6, *om6;
+    struct icmp6_hdr *icmp6;
+    struct rte_mbuf *m;
+
+    /* copy ip6 hdr from subject packet */
+    if ((m = rte_pktmbuf_copy(m6, mp, 0, sizeof(*ip6))) == NULL)
+	return 0;
+
+    /* set ip6/icmp6/ns hdr fields*/
+    ip6 = rte_pktmbuf_mtod(m, struct ip6_hdr *);
+    icmp6 = (struct icmp6_hdr *)(ip6 + 1);
+    ns = (struct nd_neighbor_solicit *)icmp6;
+    ip6->ip6_nxt = IPPROTO_ICMPV6;
+    ip6->ip6_plen = sizeof *ns;
+    icmp6->icmp6_type = ND_NEIGHBOR_SOLICIT;
+    icmp6->icmp6_code = 0;
+    icmp6->icmp6_cksum = 0; /* will send with 0 cksum */
+    ns->nd_ns_target = ip6->ip6_dst;
+
+    /* set solicited-node multicast dst */
+    memset(&ip6->ip6_dst, 0, 16);
+    ip6->ip6_dst.s6_addr[0] = 0xff;
+    ip6->ip6_dst.s6_addr[1] = 0x02;
+    ip6->ip6_dst.s6_addr[11] = 0x01;
+    ip6->ip6_dst.s6_addr[12] = 0xff;
+    ip6->ip6_dst.s6_addr[13] = ns->nd_ns_target.s6_addr[13];
+    ip6->ip6_dst.s6_addr[14] = ns->nd_ns_target.s6_addr[14];
+    ip6->ip6_dst.s6_addr[15] = ns->nd_ns_target.s6_addr[15];
+
+    base = ((uint8_t *)(ip6 + 1) + ntohs(ip6->ip6_plen));
+    om = (struct omniSubHdr *)base;
+    olen = 0;
+
+    aero_cli_ifattr(om, &slen);
+    om = (struct omniSubHdr *)((uint8_t *)om + slen);
+    olen += slen;
+
+#ifdef AERO_VTNSI
+
+    // Start of Auth Block
+
+    // Calculate Authentication Offset
+    uint8_t authOffset;
+
+    // assumes no remainder
+    uint16_t authOffsetBytes = ((uint8_t *)om - (uint8_t *)base);
+
+    if (authOffsetBytes % 8)
+    {
+        syslog(LOG_INFO, "OM is not on an 8 octet bound!");
+    }
+
+    authOffset = authOffsetBytes / 8;
+
+    // Add Timestamp Suboption
+    olen += add_timestamp_subopt((uint8_t **)&om);
+
+    // Add Authentication
+    if (AUTH == AUTH_HMAC) {
+        uint8_t hmacLenBytes = get_hmac_length();
+        tr = (struct omniTrail *)((uint8_t *)om + hmacLenBytes);
+        if ((olen + hmacLenBytes) % 8)
+        {
+    	syslog(LOG_INFO, "olen not on a 8 octet bound");
+        }
+        tr->omniLen = (olen + hmacLenBytes) / 8;
+        tr->authOffset = authOffset;
+        uint8_t secret_key[] = "secret";
+        olen += add_hmac(
+    	(uint8_t **)&om,
+    	secret_key, sizeof(secret_key) - 1,
+    	1,
+    	ip6,
+    	(uint8_t *)om - (uint8_t *)ip6 + 8);
+    } else if (AUTH == AUTH_RSA) {
+        EVP_PKEY *pkey = get_rsa_pkey(
+    	(const uint8_t*)TEST_RSA_PRIV_PEM,
+    	strlen(TEST_RSA_PRIV_PEM));
+        size_t rsaLenBytes = get_rsa_len_pkey(pkey);
+        tr = (struct omniTrail *)((uint8_t *)om + rsaLenBytes);
+        if ((olen + rsaLenBytes) % 8)
+        {
+    	syslog(LOG_INFO, "olen not on a 8 octet bound");
+        }
+        tr->omniLen = ((olen + rsaLenBytes) / 8);
+        tr->authOffset = authOffset;
+        olen += add_rsa(
+    	(uint8_t **)&om, ip6, pkey,
+    	(uint8_t *)om - (uint8_t *)ip6);
+    } else {
+        syslog(LOG_INFO, "No Authentication Chosen");
+        tr = (struct omniTrail *)om;
+        tr->omniLen = (olen / 8);
+        tr->authOffset = 0xff;
+    }
+#else /* AERO_VTNSI */
+    tr = (struct omniTrail *)om;
+    tr->omniLen = (olen / 8);
+    tr->authOffset = 0xff;
+#endif /* AERO_VTNSI */
+
+    rte_pktmbuf_pkt_len(m) += olen;
+
+#ifdef AERO_NOTYET
+    tr->omniChk = om_chksum(base, (olen + sizeof (*tr)));
+#else
+    tr->omniChk = 0;
+#endif
+    rte_pktmbuf_pkt_len(m) += sizeof (*tr);
+
+    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
+	   (uint16_t)(sizeof (*om6)));
+
+    if (!om6) {
+	syslog(LOG_INFO, "aero_client: om6 prepend failed");
+	rte_pktmbuf_free(m);
+	return 0;
+    }
+
+    /* Copy IPv6 header, set dst, src */
+    memcpy ((void *)om6, (void *)ip6, sizeof (*ip6));
+    om6->ip6_plen = htons(rte_pktmbuf_pkt_len(m)-sizeof(*om6));
+    om6->ip6_dst = *omdst; om6->ip6_src = omni_mla;
+    om6->ip6_nxt = IPPROTO_IPV6;
+
+    /* Set DSCP to '111111' for IPv6 ND messages */
+    om6->ip6_flow |= htonl(0x0ff00000);
+
+    /* Send out with UDP/IPv4 encapsulation */
+    /* XXX - need multilink decision for b interface */
+    struct aeroIfSock *b;
+    int i = 0;
+    while ((b = &aeroIfSock[i++]) &&
+	   (b->sockType != AERO_SOCK_UDP4));
+
+    if (b)
+	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
+		0, (struct sockaddr *)&lldst, sizeof(lldst));
+
+    rte_pktmbuf_free(m);
+    return 0;
+}
+
+/*
  * Handle OMNI interface IPv6 ND messages.
  */
 int aero_omni_nd (struct rte_mbuf *m, struct ip6_hdr *ip6,
@@ -1867,7 +2021,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		*headMLA = nbr;
 
 		/* these will both be the rtr's MLA from now on */
-		memcpy (&nbr->ip6_nbr, &ip6->ip6_src, 16);
 		memcpy (&nbr->ip6_mla, &om6->ip6_src, 16);
 		nbr->ident = (uint32_t)rand();
 		nbr->index = nbrID++;
@@ -1919,7 +2072,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		if (nbr2) nbr2->prevIND = nbr;
 		*headIND = nbr;
 
-		memcpy (&nbr->ip6_nbr, &ip6->ip6_src, 16);
 		memcpy (&nbr->ip6_gua, &om6->ip6_src, 16);
 		memcpy (&nbr->ip6_mla, &mla, 16);
 		nbr->ident = (uint32_t)rand();
@@ -1984,7 +2136,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		if (nbr2) nbr2->prevIND = nbr;
 		*headIND = nbr;
 
-		memcpy (&nbr->ip6_nbr, &ip6->ip6_src, 16);
 		memcpy (&nbr->ip6_gua, &om6->ip6_src, 16);
 		memcpy (&nbr->ip6_mla, &mla, 16);
 		nbr->ident = (uint32_t)rand();
@@ -2164,7 +2315,6 @@ int aero_link_nd_proxy (struct rte_mbuf *m, struct ip6_hdr *om6,
 		if (nbr2) nbr2->prevIND = nbr;
 		*headIND = nbr;
 
-		memcpy (&nbr->ip6_nbr, &ip6->ip6_src, 16);
 		memcpy (&nbr->ip6_mla, &om6->ip6_src, 16);
 		nbr->ident = (uint32_t)rand();
 		nbr->index = nbrID++;
@@ -2509,22 +2659,70 @@ int aero_run_loop_client(int epollfd)
 			}
 		    }
 
-		    /* for unicast IPv6, locate NCE by MAC address */
+		    /* for unicast IPv6, locate NCE by MLA */
 		    if (!ipv6nd) {
+			struct aeroNCE **headMLA;
 
 			/* non-ND multicast (e.g., MLD) - drop for now */
 			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
 			    goto c_next;
 
+			headMLA = &aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
+			nbr = *headMLA;
+			while (nbr && (memcmp ((void *)&nbr->ip6_mla,
+			       (void *)&ip6->ip6_dst, 16))) nbr = nbr->nextMLA;
+
 			if (!nbr) {
-			    nbr = aeroNcacheByMLA[ip6->ip6_dst.s6_addr[15]];
-			    while (nbr && (memcmp ((void *)&nbr->ip6_mla,
-				   (void *)&ip6->ip6_dst, 16)))
-				nbr = nbr->nextMLA;
+			    struct aeroNCE **headIND;
+			    struct aeroNCE *nbr2;
+
+			    if (!(nbr = (struct aeroNCE *)malloc(sizeof *nbr)))
+				goto c_next;
+
+			    memset (nbr, 0, sizeof(*nbr));
+			    nbr->prevMLA = (struct aeroNCE *)NULL;
+			    nbr->nextMLA = nbr2 = *headMLA;
+			    if (nbr2) nbr2->prevMLA = nbr;
+			    *headMLA = nbr;
+
+			    headIND = &aeroNcacheByIND[nbrID & 0xff];
+			    nbr->prevIND = (struct aeroNCE *)NULL;
+			    nbr->nextIND = nbr2 = *headIND;
+			    if (nbr2) nbr2->prevIND = nbr;
+			    *headIND = nbr;
+
+			    memcpy (&nbr->ip6_gua, &ip6->ip6_dst, 16);
+			    memcpy (&nbr->ip6_mla, &ip6->ip6_dst, 16);
+			    memcpy (&nbr->lldst, &lldst, sizeof(lldst));
+			    nbr->ident = (uint32_t)rand();
+			    nbr->index = nbrID++;
+			    nbr->mfs = 1280;
+
+			    /* queue pending unicast */
+			    nbr->m = m;
+
+			    /* send NS */
+			    aero_omni_send_ns (m, &lldst, &omdst);
+
+			    /* service next packet */
+			    goto c_nextm;
 			}
 
-			if (nbr)
-			    memcpy (&lldst, &nbr->lldst, sizeof(lldst));
+			if (nbr->m) {
+			    /* free previous wunicast (drop packet) */
+			    rte_pktmbuf_free(nbr->m);
+
+			    /* queue pending unicast */
+			    nbr->m = m;
+
+			    /* send NS, subject to rate limiting */
+
+			    /* service next packet */
+			    goto c_nextm;
+			}
+
+			/* Now have nbr in REACHABLE state */
+			memcpy (&lldst, &nbr->lldst, sizeof(lldst));
 		    }
 
 		    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
