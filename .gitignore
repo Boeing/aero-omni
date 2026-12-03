@@ -9,6 +9,7 @@ config.h
 config.h.in
 config.log
 configure
+configure~
 .deps/
 aerod
 stamp-h1
