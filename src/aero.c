@@ -1431,7 +1431,7 @@ void aero_dhcpv6_srvrep(struct aeroDHCPv6Msg *dhc,  uint16_t len,
 /*
  * Send an NS based on unicast IPv6 
  */
-int aero_omni_send_ns (struct rte_mbuf *m6, struct sockaddr_in *lldst,
+int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
 		       struct in6_addr *omdst)
 {
 
@@ -1443,17 +1443,23 @@ int aero_omni_send_ns (struct rte_mbuf *m6, struct sockaddr_in *lldst,
     struct ip6_hdr *ip6, *om6;
     struct icmp6_hdr *icmp6;
     struct rte_mbuf *m;
+    uint16_t len = sizeof(*oip6);
 
-    /* copy ip6 hdr from subject packet */
-    if ((m = rte_pktmbuf_copy(m6, mp, 0, sizeof(*ip6))) == NULL)
+    if (!(m = rte_pktmbuf_alloc(mp)))
 	return 0;
 
     /* set ip6/icmp6/ns hdr fields*/
     ip6 = rte_pktmbuf_mtod(m, struct ip6_hdr *);
     icmp6 = (struct icmp6_hdr *)(ip6 + 1);
     ns = (struct nd_neighbor_solicit *)icmp6;
+
+    /* copy ip6 from subject packet */
+    memcpy((void *)ip6, (void *)oip6, len);
+    
     ip6->ip6_nxt = IPPROTO_ICMPV6;
     ip6->ip6_plen = sizeof *ns;
+    ip6->ip6_hops = 255;
+    ip6->ip6_src = omni_mla;
     icmp6->icmp6_type = ND_NEIGHBOR_SOLICIT;
     icmp6->icmp6_code = 0;
     icmp6->icmp6_cksum = 0; /* will send with 0 cksum */
@@ -1575,12 +1581,301 @@ int aero_omni_send_ns (struct rte_mbuf *m6, struct sockaddr_in *lldst,
     while ((b = &aeroIfSock[i++]) &&
 	   (b->sockType != AERO_SOCK_UDP4));
 
-    if (b)
+    if (b) {
+syslog(LOG_INFO, "aero_omni_send_ns (4)");
 	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
 		0, (struct sockaddr *)&lldst, sizeof(lldst));
+    }
 
     rte_pktmbuf_free(m);
     return 0;
+}
+
+/*
+ * Send an NA based on soliciting NS
+ */
+int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
+		       struct in6_addr *omdst)
+{
+
+    struct nd_neighbor_advert *na;
+    struct omniTrail *tr;
+    struct omniSubHdr *om;
+    uint16_t olen, slen;
+    uint8_t *base;
+    struct ip6_hdr *ip6, *om6;
+    struct icmp6_hdr *icmp6;
+    struct rte_mbuf *m;
+    const uint8_t flags_byte = 0x80 | 0x40 | 0x20;
+    uint32_t flags_field = (uint32_t)flags_byte << 24;
+    uint16_t len = sizeof(*oip6) + ntohs(oip6->ip6_plen);
+
+    if (!(m = rte_pktmbuf_alloc(mp)))
+	return 0;
+
+    /* set ip6/icmp6/na hdr fields*/
+    ip6 = rte_pktmbuf_mtod(m, struct ip6_hdr *);
+    icmp6 = (struct icmp6_hdr *)(ip6 + 1);
+    na = (struct nd_neighbor_advert *)icmp6;
+
+    /* copy ip6/ns from subject packet */
+    memcpy((void *)ip6, (void *)oip6, len);
+
+    ip6->ip6_plen = sizeof(*na);
+    ip6->ip6_dst = ip6->ip6_src;
+    ip6->ip6_src = omni_mla;
+    icmp6->icmp6_type = ND_NEIGHBOR_ADVERT;
+    icmp6->icmp6_code = 0;
+    icmp6->icmp6_cksum = 0; /* will send with 0 cksum */
+    na->nd_na_flags_reserved = htonl(flags_field >> 0);
+
+    base = ((uint8_t *)(ip6 + 1) + ntohs(ip6->ip6_plen));
+    om = (struct omniSubHdr *)base;
+    olen = 0;
+
+    aero_cli_ifattr(om, &slen);
+    om = (struct omniSubHdr *)((uint8_t *)om + slen);
+    olen += slen;
+
+#ifdef AERO_VTNSI
+
+    // Start of Auth Block
+
+    // Calculate Authentication Offset
+    uint8_t authOffset;
+
+    // assumes no remainder
+    uint16_t authOffsetBytes = ((uint8_t *)om - (uint8_t *)base);
+
+    if (authOffsetBytes % 8)
+    {
+        syslog(LOG_INFO, "OM is not on an 8 octet bound!");
+    }
+
+    authOffset = authOffsetBytes / 8;
+
+    // Add Timestamp Suboption
+    olen += add_timestamp_subopt((uint8_t **)&om);
+
+    // Add Authentication
+    if (AUTH == AUTH_HMAC) {
+        uint8_t hmacLenBytes = get_hmac_length();
+        tr = (struct omniTrail *)((uint8_t *)om + hmacLenBytes);
+        if ((olen + hmacLenBytes) % 8)
+        {
+    	syslog(LOG_INFO, "olen not on a 8 octet bound");
+        }
+        tr->omniLen = (olen + hmacLenBytes) / 8;
+        tr->authOffset = authOffset;
+        uint8_t secret_key[] = "secret";
+        olen += add_hmac(
+    	(uint8_t **)&om,
+    	secret_key, sizeof(secret_key) - 1,
+    	1,
+    	ip6,
+    	(uint8_t *)om - (uint8_t *)ip6 + 8);
+    } else if (AUTH == AUTH_RSA) {
+        EVP_PKEY *pkey = get_rsa_pkey(
+    	(const uint8_t*)TEST_RSA_PRIV_PEM,
+    	strlen(TEST_RSA_PRIV_PEM));
+        size_t rsaLenBytes = get_rsa_len_pkey(pkey);
+        tr = (struct omniTrail *)((uint8_t *)om + rsaLenBytes);
+        if ((olen + rsaLenBytes) % 8)
+        {
+    	syslog(LOG_INFO, "olen not on a 8 octet bound");
+        }
+        tr->omniLen = ((olen + rsaLenBytes) / 8);
+        tr->authOffset = authOffset;
+        olen += add_rsa(
+    	(uint8_t **)&om, ip6, pkey,
+    	(uint8_t *)om - (uint8_t *)ip6);
+    } else {
+        syslog(LOG_INFO, "No Authentication Chosen");
+        tr = (struct omniTrail *)om;
+        tr->omniLen = (olen / 8);
+        tr->authOffset = 0xff;
+    }
+#else /* AERO_VTNSI */
+    tr = (struct omniTrail *)om;
+    tr->omniLen = (olen / 8);
+    tr->authOffset = 0xff;
+#endif /* AERO_VTNSI */
+
+    rte_pktmbuf_pkt_len(m) += olen;
+
+#ifdef AERO_NOTYET
+    tr->omniChk = om_chksum(base, (olen + sizeof (*tr)));
+#else
+    tr->omniChk = 0;
+#endif
+    rte_pktmbuf_pkt_len(m) += sizeof (*tr);
+
+    om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m,
+	   (uint16_t)(sizeof (*om6)));
+
+    if (!om6) {
+	syslog(LOG_INFO, "aero_client: om6 prepend failed");
+	rte_pktmbuf_free(m);
+	return 0;
+    }
+
+    /* Copy IPv6 header, set dst, src */
+    memcpy ((void *)om6, (void *)ip6, sizeof (*ip6));
+    om6->ip6_plen = htons(rte_pktmbuf_pkt_len(m)-sizeof(*om6));
+    om6->ip6_dst = *omdst; om6->ip6_src = omni_mla;
+    om6->ip6_nxt = IPPROTO_IPV6;
+
+    /* Set DSCP to '111111' for IPv6 ND messages */
+    om6->ip6_flow |= htonl(0x0ff00000);
+
+    /* Send out with UDP/IPv4 encapsulation */
+    /* XXX - need multilink decision for b interface */
+    struct aeroIfSock *b;
+    int i = 0;
+    while ((b = &aeroIfSock[i++]) &&
+	   (b->sockType != AERO_SOCK_UDP4));
+
+    if (b) {
+	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
+		0, (struct sockaddr *)&lldst, sizeof(lldst));
+    }
+
+    rte_pktmbuf_free(m);
+    return 0;
+}
+
+/*
+ *  Send data packet either directly or as result of receiving NA
+ */
+int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
+			struct ip6_hdr *om6, struct aeroNCE *nbr,
+			struct sockaddr_in *lldst)
+{
+    struct aeroIfSock *b;
+    uint16_t ehlen;
+    struct rte_mbuf *m_table[64];;
+    uint32_t i, j, id, mfs, nfrags;
+    struct mmsghdr mmsg[24];
+    struct iovec mvec[24][8];
+    struct ip6_frag *fh;
+
+    /* Send out with UDP/IPv4 encapsulation */
+    /* XXX - need multilink decision for b interface */
+    i = 0;
+    while ((b = &aeroIfSock[i++]) && (b->sockType != AERO_SOCK_UDP4));
+
+    if (!b) {
+	syslog(LOG_INFO, "aero_client: socket not found");
+	return 0;
+    }
+
+    /* leave room for likely L2 encapsulations */
+    if (nbr) {
+	mfs = nbr->mfs - sizeof (struct ip6_hdr) - sizeof(struct udphdr);
+	id = nbr->ident++;
+    } else {
+	/* leave room for likely L2 encapsulations */
+	mfs = 1280 - sizeof (struct ip6_hdr) -
+	      sizeof(struct udphdr);
+	id = (uint32_t)rand();
+    }
+
+    /* Create atomic fragment? */
+    if (rte_pktmbuf_pkt_len(m) <= mfs) {
+	uint16_t plen;
+    	uint8_t *mptr;
+
+	nfrags = 1;
+	ehlen = sizeof (*fh);
+	if ((mptr = (uint8_t *)rte_pktmbuf_prepend(m, ehlen))
+	    == NULL) {
+	    syslog(LOG_INFO, "aero_omni_send_pkt: exthdr failed");
+	    return 0;
+	}
+
+	memcpy(mptr, (void *)om6, sizeof(*om6));
+	om6 = (struct ip6_hdr *)mptr;
+	fh = (struct ip6_frag *)(om6 + 1);
+	fh->ip6f_nxt = om6->ip6_nxt;
+	fh->ip6f_reserved = 0;
+	fh->ip6f_offlg = 0;
+	plen = ntohs(om6->ip6_plen);
+	om6->ip6_plen = htons(plen + ehlen);
+	om6->ip6_nxt = IPPROTO_FRAGMENT;
+    } else {
+
+	/* Framgent packet */
+	if ((nfrags = rte_ipv6_fragment_packet(m, &m_table[0],
+			64, mfs, mp, mp)) < 0) {
+	    syslog(LOG_INFO, "aero_client: fragmentation fail");
+	    return 0;
+	}
+    }
+
+    /* link up fragment(s) for transmission */
+    memset(mmsg, 0, sizeof(mmsg));
+    for (i = 0; i < nfrags; i++) {
+	struct rte_mbuf *z = (nfrags == 1) ? m : m_table[i];
+
+	om6 = rte_pktmbuf_mtod(z, struct ip6_hdr *);
+	fh = (struct ip6_frag *)(om6 + 1);
+	fh->ip6f_ident = id;
+
+#ifdef AERO_NOTYET
+	if (nbr) {
+	  struct omniSRH *srh;
+	  uint16_t plen;
+	  uint8_t *mptr;
+
+	  /* add omniSRH to first mbuf of each fragment */
+	  ehlen = sizeof (*srh) + sizeof (omdst);
+	  if ((mptr = (uint8_t *)rte_pktmbuf_prepend(z, ehlen))
+	      == NULL) {
+	      syslog(LOG_INFO, "aero_client: exthdr failed");
+	      goto c_next;
+	  }
+
+	  memcpy(mptr, (void *)om6, sizeof(*om6));
+	  om6 = (struct ip6_hdr *)mptr;
+	  srh = (struct omniSRH *)(om6 + 1);
+	  srh->rh.ip6r_nxt = om6->ip6_nxt;
+	  srh->rh.ip6r_len = 4;
+	  srh->rh.ip6r_type = OMNI_SRH_TYPE;
+	  srh->rh.ip6r_segleft = 2;
+	  srh->sid[0] = nbr->ip6_nbr;
+	  srh->sid[1] = nbr->ip6_mla;
+	  plen = ntohs(om6->ip6_plen);
+	  om6->ip6_plen = htons(plen + ehlen);
+	  om6->ip6_nxt = IPPROTO_ROUTING;
+	}
+#endif /* AERO_NOTYET */
+
+	for (j = 0; (z && (j < 8)); j++) {
+	  mvec[i][j].iov_base = rte_pktmbuf_mtod(z, uint8_t *);
+	  mvec[i][j].iov_len = rte_pktmbuf_data_len(z);
+	  z = z->next;
+	}
+
+	if (z) {
+	    for (j = 0; (nfrags > 1 && nfrags > j); j++)
+		rte_pktmbuf_free(m_table[j]);
+
+	    syslog(LOG_INFO, "aero_omni_send_pkt: too many mbufs");
+	    return 0;
+	}
+
+	mmsg[i].msg_hdr.msg_name = (void *)&lldst;
+	mmsg[i].msg_hdr.msg_namelen = sizeof(lldst);
+	mmsg[i].msg_hdr.msg_iov = mvec[i];
+	mmsg[i].msg_hdr.msg_iovlen = j;
+    }
+
+    sendmmsg (b->sockId, mmsg, nfrags, 0);
+
+    for (j = 0; (nfrags > 1 && nfrags > j); j++)
+	rte_pktmbuf_free(m_table[j]);
+
+    return 1;
 }
 
 /*
@@ -2079,12 +2374,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->mfs = 1280;
 	    }
 
-	    /* XXX - calculate checksum and return to OMNI */
-	    icmp6->icmp6_cksum = 0;
-	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
-				(void *)icmp6, ntohs(ip6->ip6_plen));
-	    icmp6->icmp6_cksum = cs;
-
 	    if (!(rte_lpm6_is_rule_present(lpm6,
 		    (const struct rte_ipv6_addr *)&nbr->ip6_gua,
 		    128, &nbr->index))) {
@@ -2100,8 +2389,11 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    /* Record most-recent llsrc */
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
 
+	    /* return NA */
+	    aero_omni_send_na (ip6, llsrc, &om6->ip6_src);
+	    
 	    *n = nbr;
-	    return 1;
+	    return 0;
 	}
 	break;
 
@@ -2143,12 +2435,6 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		nbr->mfs = 1280;
 	    }
 
-	    /* XXX - calculate checksum and return to OMNI */
-	    icmp6->icmp6_cksum = 0;
-	    uint16_t cs = icmpv6_checksum(&ip6->ip6_src, &ip6->ip6_dst,
-				(void *)icmp6, ntohs(ip6->ip6_plen));
-	    icmp6->icmp6_cksum = cs;
-
 	    if (!(rte_lpm6_is_rule_present(lpm6,
 		    (const struct rte_ipv6_addr *)&nbr->ip6_gua,
 		    128, &nbr->index))) {
@@ -2164,8 +2450,35 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    /* Record most-recent llsrc */
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
 
+	    /* send queued packet, if any */
+	    if (nbr->m) {
+		struct ip6_hdr *om6, *oip6;
+		struct rte_mbuf *m2;
+
+		m2 = nbr->m; nbr->m = (struct rte_mbuf *)NULL;
+
+		oip6 = rte_pktmbuf_mtod(m2, struct ip6_hdr *);
+		om6 = (struct ip6_hdr *)rte_pktmbuf_prepend(m2,
+		       (uint16_t)(sizeof (*om6)));
+
+		if (!om6) {
+		    syslog(LOG_INFO, "aero_client: om6 prepend failed");
+		    rte_pktmbuf_free(m2);
+		    *n = nbr; return 0;
+		}
+
+		/* Copy IPv6 header, set dst, src */
+		memcpy ((void *)om6, (void *)oip6, sizeof (*oip6));
+		om6->ip6_plen = htons(rte_pktmbuf_pkt_len(m)-sizeof(*om6));
+		om6->ip6_dst = nbr->ip6_mla; om6->ip6_src = omni_mla;
+		om6->ip6_nxt = IPPROTO_IPV6;
+
+		aero_omni_send_pkt (m2, oip6, om6, nbr, llsrc);
+		rte_pktmbuf_free(m2);
+	    }
+
 	    *n = nbr;
-	    return 1;
+	    return 0;
 	}
     }
 
@@ -2552,14 +2865,11 @@ int aero_run_loop_client(int epollfd)
     struct ip6_hdr *ip6, *om6;
     struct in6_addr omdst;
     struct iphdr *ip4;
-    struct rte_mbuf *m, *mo, *m_table[64];
-    struct mmsghdr mmsg[24];
-    struct iovec mvec[24][8];
+    struct rte_mbuf *m, *mo;
     uint8_t *pkt, *ulp;
-    int n, nfds, i, j, len, ipv6nd, ipv6ra, ipv6rs;
-    uint32_t id, mfs, nfrags;
+    int n, nfds, i, len, ipv6nd, ipv6ra, ipv6rs;
     struct ip6_frag *fh;
-    uint16_t mslen, olen, ehlen;
+    uint16_t mslen, olen;
     struct omniSubHdr *om;
     struct sigaction sa = {
 	.sa_handler = aero_client_maint,
@@ -2618,6 +2928,7 @@ int aero_run_loop_client(int epollfd)
 		    goto c_next;
 		}
 
+syslog(LOG_INFO, "AERO_SOCK_OMNI (1)");
 		rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) = len;
 
 		ip4 = (struct iphdr *)pkt;
@@ -2632,6 +2943,7 @@ int aero_run_loop_client(int epollfd)
                                 rte_pktmbuf_pkt_len(m));
                         goto c_next;
 		} else {
+syslog(LOG_INFO, "AERO_SOCK_OMNI (2)");
 
 		    /* Initialize lldst, omdst (both may change) */
 		    memcpy (&lldst, &omni_rv4, sizeof(lldst));
@@ -2662,6 +2974,7 @@ int aero_run_loop_client(int epollfd)
 		    /* for unicast IPv6, locate NCE by MLA */
 		    if (!ipv6nd) {
 			struct aeroNCE **headMLA;
+syslog(LOG_INFO, "AERO_SOCK_OMNI (3)");
 
 			/* non-ND multicast (e.g., MLD) - drop for now */
 			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
@@ -2672,6 +2985,7 @@ int aero_run_loop_client(int epollfd)
 			while (nbr && (memcmp ((void *)&nbr->ip6_mla,
 			       (void *)&ip6->ip6_dst, 16))) nbr = nbr->nextMLA;
 
+syslog(LOG_INFO, "AERO_SOCK_OMNI (4)");
 			if (!nbr) {
 			    struct aeroNCE **headIND;
 			    struct aeroNCE *nbr2;
@@ -2702,7 +3016,8 @@ int aero_run_loop_client(int epollfd)
 			    nbr->m = m;
 
 			    /* send NS */
-			    aero_omni_send_ns (m, &lldst, &omdst);
+syslog(LOG_INFO, "aero_omni_send_ns (0.1)");
+			    aero_omni_send_ns (ip6, &lldst, &omdst);
 
 			    /* service next packet */
 			    goto c_nextm;
@@ -2716,6 +3031,8 @@ int aero_run_loop_client(int epollfd)
 			    nbr->m = m;
 
 			    /* send NS, subject to rate limiting */
+syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
+			    aero_omni_send_ns (ip6, &lldst, &omdst);
 
 			    /* service next packet */
 			    goto c_nextm;
@@ -2750,17 +3067,6 @@ int aero_run_loop_client(int epollfd)
 			    om6->ip6_flow &= htonl(0xfdffffff);
 		    }
 
-		    /* Send out with UDP/IPv4 encapsulation */
-		    /* XXX - need multilink decision for b interface */
-		    i = 0;
-		    while ((b = &aeroIfSock[i++]) &&
-			   (b->sockType != AERO_SOCK_UDP4));
-
-		    if (!b) {
-			syslog(LOG_INFO, "aero_client: socket not found");
-			goto c_next;
-		    }
-
 		    /*
 		     * XXX - need to use raw socket with IP_HDRINCL in
 		     * subsequent send*() syscalls so that the DSCP and
@@ -2768,6 +3074,18 @@ int aero_run_loop_client(int epollfd)
 		     * L2 IP encapsulation header.
 		     */
 		    if (ipv6nd) {
+
+			/* Send out with UDP/IPv4 encapsulation */
+		 	/* XXX - need multilink decision for b interface */
+			i = 0;
+			while ((b = &aeroIfSock[i++]) &&
+				(b->sockType != AERO_SOCK_UDP4));
+
+			if (!b) {
+			    syslog(LOG_INFO, "aero_client: socket not found");
+			    goto c_next;
+			}
+
 		    	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
 				0, (struct sockaddr *)&lldst, sizeof(lldst));
 
@@ -2793,113 +3111,8 @@ int aero_run_loop_client(int epollfd)
 			goto c_next;
 		    }
 
-		    /* data plane packet */
-		    /* leave room for likely L2 encapsulations */
-		    if (nbr) {
-			mfs = nbr->mfs - sizeof (struct ip6_hdr) -
-			      sizeof(struct udphdr);
-			id = nbr->ident++;
-		    } else {
-			/* leave room for likely L2 encapsulations */
-			mfs = 1280 - sizeof (struct ip6_hdr) -
-			      sizeof(struct udphdr);
-			id = (uint32_t)rand();
-		    }
-
-		    /* Create atomic fragment? */
-		    if (rte_pktmbuf_pkt_len(m) <= mfs) {
-			uint16_t plen;
-    			uint8_t *mptr;
-
-			nfrags = 1;
-			ehlen = sizeof (*fh);
-			if ((mptr = (uint8_t *)rte_pktmbuf_prepend(m, ehlen))
-			    == NULL) {
-			    syslog(LOG_INFO, "aero_client: exthdr failed");
-			    goto c_next;
-			}
-
-			memcpy(mptr, (void *)om6, sizeof(*om6));
-			om6 = (struct ip6_hdr *)mptr;
-			fh = (struct ip6_frag *)(om6 + 1);
-			fh->ip6f_nxt = om6->ip6_nxt;
-			fh->ip6f_reserved = 0;
-			fh->ip6f_offlg = 0;
-			plen = ntohs(om6->ip6_plen);
-			om6->ip6_plen = htons(plen + ehlen);
-			om6->ip6_nxt = IPPROTO_FRAGMENT;
-		    } else {
-
-			/* Framgent packet */
-			if ((nfrags = rte_ipv6_fragment_packet(m, &m_table[0],
-					64, mfs, mp, mp)) < 0) {
-			    syslog(LOG_INFO, "aero_client: fragmentation fail");
-			    goto c_next;
-			}
-		    }
-
-		    /* link up fragment(s) for transmission */
-		    memset(mmsg, 0, sizeof(mmsg));
-		    for (i = 0; i < nfrags; i++) {
-			struct rte_mbuf *z = (nfrags == 1) ? m : m_table[i];
-
-			om6 = rte_pktmbuf_mtod(z, struct ip6_hdr *);
-			fh = (struct ip6_frag *)(om6 + 1);
-			fh->ip6f_ident = id;
-
-#ifdef AERO_NOTYET
-			if (nbr) {
-			  struct omniSRH *srh;
-			  uint16_t plen;
-			  uint8_t *mptr;
-
-			  /* add omniSRH to first mbuf of each fragment */
-			  ehlen = sizeof (*srh) + sizeof (omdst);
-			  if ((mptr = (uint8_t *)rte_pktmbuf_prepend(z, ehlen))
-			      == NULL) {
-			      syslog(LOG_INFO, "aero_client: exthdr failed");
-			      goto c_next;
-			  }
-
-			  memcpy(mptr, (void *)om6, sizeof(*om6));
-			  om6 = (struct ip6_hdr *)mptr;
-			  srh = (struct omniSRH *)(om6 + 1);
-			  srh->rh.ip6r_nxt = om6->ip6_nxt;
-			  srh->rh.ip6r_len = 4;
-			  srh->rh.ip6r_type = OMNI_SRH_TYPE;
-			  srh->rh.ip6r_segleft = 2;
-			  srh->sid[0] = nbr->ip6_nbr;
-			  srh->sid[1] = nbr->ip6_mla;
-			  plen = ntohs(om6->ip6_plen);
-			  om6->ip6_plen = htons(plen + ehlen);
-			  om6->ip6_nxt = IPPROTO_ROUTING;
-			}
-#endif /* AERO_NOTYET */
-
-			for (j = 0; (z && (j < 8)); j++) {
-			  mvec[i][j].iov_base = rte_pktmbuf_mtod(z, uint8_t *);
-			  mvec[i][j].iov_len = rte_pktmbuf_data_len(z);
-			  z = z->next;
-			}
-
-			if (z) {
-			    for (j = 0; (nfrags > 1 && nfrags > j); j++)
-				rte_pktmbuf_free(m_table[j]);
-
-			    syslog(LOG_INFO, "aero_client: too many mbuf");
-			    goto c_next;
-			}
-
-			mmsg[i].msg_hdr.msg_name = (void *)&lldst;
-			mmsg[i].msg_hdr.msg_namelen = sizeof(lldst);
-			mmsg[i].msg_hdr.msg_iov = mvec[i];
-			mmsg[i].msg_hdr.msg_iovlen = j;
-		    }
-
-		    sendmmsg (b->sockId, mmsg, nfrags, 0);
-
-		    for (j = 0; (nfrags > 1 && nfrags > j); j++)
-			rte_pktmbuf_free(m_table[j]);
+		    /* send data packet */
+		    aero_omni_send_pkt (m, ip6, om6, nbr, &lldst);
 
 		    /* will free m */
 		    goto c_next;
