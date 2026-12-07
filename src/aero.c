@@ -2825,7 +2825,7 @@ syslog(LOG_ERR, "aero_client_maint: sending RS");
 int aero_run_loop_client(int epollfd)
 {
     struct epoll_event events[10];
-    struct aeroIfSock *a;
+    struct aeroIfSock *a, *b;
     struct sockaddr_in llsrc, lldst;
     socklen_t slen = sizeof(llsrc);
     struct itimerval new_timer;
@@ -2836,7 +2836,7 @@ int aero_run_loop_client(int epollfd)
     struct iphdr *ip4;
     struct rte_mbuf *m, *mo;
     uint8_t *pkt, *ulp;
-    int n, nfds, len, ipv6nd, ipv6ra, ipv6rs;
+    int n, nfds, i, len, ipv6nd, ipv6ra, ipv6rs;
     struct ip6_frag *fh;
     uint16_t mslen, olen;
     struct omniSubHdr *om;
@@ -2897,7 +2897,6 @@ int aero_run_loop_client(int epollfd)
 		    goto c_next;
 		}
 
-syslog(LOG_INFO, "AERO_SOCK_OMNI (1)");
 		rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) = len;
 
 		ip4 = (struct iphdr *)pkt;
@@ -2912,7 +2911,6 @@ syslog(LOG_INFO, "AERO_SOCK_OMNI (1)");
                                 rte_pktmbuf_pkt_len(m));
                         goto c_next;
 		} else {
-syslog(LOG_INFO, "AERO_SOCK_OMNI (2)");
 
 		    /* Initialize lldst, omdst (both may change) */
 		    memcpy (&lldst, &omni_rv4, sizeof(lldst));
@@ -2943,7 +2941,6 @@ syslog(LOG_INFO, "AERO_SOCK_OMNI (2)");
 		    /* for unicast IPv6, locate NCE by MLA */
 		    if (!ipv6nd) {
 			struct aeroNCE **headMLA;
-syslog(LOG_INFO, "AERO_SOCK_OMNI (3)");
 
 			/* non-ND multicast (e.g., MLD) - drop for now */
 			if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
@@ -2954,7 +2951,6 @@ syslog(LOG_INFO, "AERO_SOCK_OMNI (3)");
 			while (nbr && (memcmp ((void *)&nbr->ip6_mla,
 			       (void *)&ip6->ip6_dst, 16))) nbr = nbr->nextMLA;
 
-syslog(LOG_INFO, "AERO_SOCK_OMNI (4)");
 			if (!nbr) {
 			    struct aeroNCE **headIND;
 			    struct aeroNCE *nbr2;
@@ -3044,8 +3040,23 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 		     */
 		    if (ipv6nd) {
 
+			/*
+			 * XXX - there is some kind of bug with specifying
+			 * the sending sockId. It should just be "udp4_fd"
+			 * always, but plugging in that value doesn't seem
+			 * to work. Need to debug.
+			 */
+			i = 0;
+			while ((b = &aeroIfSock[i++]) &&
+				(b->sockType != AERO_SOCK_UDP4));
+
+			if (!b) {
+			    syslog(LOG_INFO, "aero_client: socket not found");
+			    goto c_next;
+			}
+
 			/* Send out with UDP/IPv4 encapsulation */
-		    	sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
+		    	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
 				0, (struct sockaddr *)&lldst, sizeof(lldst));
 
 			/* cache RS for future iterations */
@@ -3063,7 +3074,7 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 				prl->rs.m = m;
 				prl->rs.om6 = om6;
 				gettimeofday (&prl->rs.sent, NULL);
-				prl->rs.sid = udp4_fd;
+				prl->rs.sid = b->sockId;
 				goto c_nextm;
 			     }
 			}
