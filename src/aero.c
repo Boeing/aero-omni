@@ -96,7 +96,6 @@ struct aeroIfSock {
 } aeroIfSock[100];
 
 int aero_rtable_init = 0;
-int aero_rtable_sk = 0;
 
 #ifdef AERO_DPDK
 /* IPv6 forwarding table */
@@ -906,7 +905,7 @@ int aero_init_sockets(aeroNode *current)
     struct sockaddr_in sin;
     struct sockaddr_in6 sin6;
     struct epoll_event ev;
-    int epollfd, sockfd;
+    int epollfd;
     int i = 0, index = 0;
     int on = 1;
 
@@ -936,8 +935,8 @@ int aero_init_sockets(aeroNode *current)
      * Netlink socket for receiving routing updates; interface state
      * change updates
      */
-    sockfd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (sockfd < 0)
+    rtnl_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (rtnl_fd < 0)
     {
 	syslog(LOG_ERR, "sock(0.5): invalid fd: %s", strerror(errno));
 	return -1;
@@ -948,19 +947,17 @@ int aero_init_sockets(aeroNode *current)
         .nl_groups = RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE
     };
 
-    if (bind(sockfd, (struct sockaddr *)&nlAddr, sizeof(nlAddr)) < 0) {
-	syslog(LOG_ERR, "sock(0.5.5): sockfd bind failed: %s", strerror(errno));
+    if (bind(rtnl_fd, (struct sockaddr *)&nlAddr, sizeof(nlAddr)) < 0) {
+	syslog(LOG_ERR, "sock(0.5.5): rtnl_fd bind failed: %s", strerror(errno));
         return -1;
     }
 
-    aero_rtable_sk = sockfd;
-
     ev.events = EPOLLIN;
     ev.data.fd = index;
-    aeroIfSock[index].sockId = sockfd;
+    aeroIfSock[index].sockId = rtnl_fd;
     aeroIfSock[index].sockType = AERO_SOCK_RTNL;
     aeroIfSock[index++].ifIndex = 0;
-    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, rtnl_fd, &ev) == -1) {
 	syslog(LOG_ERR, "sock(0.6): epoll_ctl fail: %s", strerror(errno));
 	return -1;
     }
@@ -971,8 +968,8 @@ int aero_init_sockets(aeroNode *current)
 	if (!strcmp(interface->ifGroup, "manet")) {
 
 	    /* raw MAC-layer encapsulation (ETH_P_OMNI) */
-	    sockfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_OMNI));
-	    if (sockfd < 0) {
+	    eth_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_OMNI));
+	    if (eth_fd < 0) {
 		syslog(LOG_ERR, "sock(1): invalid fd: %s", strerror(errno));
 		return -1;
 	    }
@@ -982,17 +979,17 @@ int aero_init_sockets(aeroNode *current)
 	    sll.sll_ifindex = if_nametoindex(interface->ifName);
 
 	    /* bind socket to interface */
-	    if (bind (sockfd, (struct sockaddr *)&sll, sizeof (sll))) {
+	    if (bind (eth_fd, (struct sockaddr *)&sll, sizeof (sll))) {
 		syslog(LOG_ERR, "sock(2), bind failed: %s", strerror(errno));
 		return -1;
 	    }
 
 	    ev.events = EPOLLIN;
 	    ev.data.fd = index;
-	    aeroIfSock[index].sockId = sockfd;
+	    aeroIfSock[index].sockId = eth_fd;
 	    aeroIfSock[index].sockType = AERO_SOCK_ETH;
 	    aeroIfSock[index++].ifIndex = sll.sll_ifindex;
-	    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+	    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, eth_fd, &ev) == -1) {
 		syslog(LOG_ERR, "sock(3): epoll_ctl fail: %s", strerror(errno));
 		return -1;
 	    }
@@ -1003,14 +1000,14 @@ int aero_init_sockets(aeroNode *current)
 	}
 
 	/* raw IPv4 encapsulation (IPPROTO_OMNI) */
-	sockfd = socket(AF_INET, SOCK_RAW, IPPROTO_OMNI);
-	if (sockfd < 0)
+	ip4_fd = socket(AF_INET, SOCK_RAW, IPPROTO_OMNI);
+	if (ip4_fd < 0)
 	{
 	    syslog(LOG_ERR, "sock(4): invalid fd: %s", strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
+	if (setsockopt(ip4_fd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
 		       strlen(interface->ifName))) {
 	    syslog(LOG_ERR, "sock(5), bind failed: %s", strerror(errno));
 	    return -1;
@@ -1018,23 +1015,23 @@ int aero_init_sockets(aeroNode *current)
 
 	ev.events = EPOLLIN;
 	ev.data.fd = index;
-	aeroIfSock[index].sockId = sockfd;
+	aeroIfSock[index].sockId = ip4_fd;
 	aeroIfSock[index].sockType = AERO_SOCK_IP4;
 	aeroIfSock[index++].ifIndex = if_nametoindex(interface->ifName);
-	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, ip4_fd, &ev) == -1) {
 	    syslog(LOG_ERR, "sock(6): epoll_ctl fail: %s", strerror(errno));
 	    return -1;
 	}
 
 	/* raw IPv6 encapsulation (IPPROTO_OMNI) */
-	sockfd = socket(AF_INET6, SOCK_RAW, IPPROTO_OMNI);
-	if (sockfd < 0)
+	ip6_fd = socket(AF_INET6, SOCK_RAW, IPPROTO_OMNI);
+	if (ip6_fd < 0)
 	{
 	    syslog(LOG_ERR, "sock(7): invalid fd: %s", strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
+	if (setsockopt(ip6_fd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
 		       strlen(interface->ifName))) {
 	    syslog(LOG_ERR, "sock(8), bind failed: %s", strerror(errno));
 	    return -1;
@@ -1042,44 +1039,44 @@ int aero_init_sockets(aeroNode *current)
 
 	ev.events = EPOLLIN;
 	ev.data.fd = index;
-	aeroIfSock[index].sockId = sockfd;
+	aeroIfSock[index].sockId = ip6_fd;
 	aeroIfSock[index].sockType = AERO_SOCK_IP6;
 	aeroIfSock[index++].ifIndex = if_nametoindex(interface->ifName);
-	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, ip6_fd, &ev) == -1) {
 	    syslog(LOG_ERR, "sock(9): epoll_ctl fail: %s", strerror(errno));
 	    return -1;
 	}
 
 	/* UDP/IPv4 socket */
-	sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (sockfd < 0)
+	udp4_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (udp4_fd < 0)
 	{
 	    syslog(LOG_ERR, "sock(10): invalid fd: %s", strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
+	if (setsockopt(udp4_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(11): SO_REUSEADDR invalid: %s",
 	           strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
+	if (setsockopt(udp4_fd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
 		       strlen(interface->ifName))) {
 	    syslog(LOG_ERR, "sock(12), bind failed: %s", strerror(errno));
 	    return -1;
 	}
 
 #ifdef AERO_NOTYET
-	if (setsockopt(sockfd, IPPROTO_IP, IP_HDRINCL, &on, sizeof(on)) < 0)
+	if (setsockopt(udp4_fd, IPPROTO_IP, IP_HDRINCL, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(xx): IP_HDRINCL invalid: %s",
 	           strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on)) < 0)
+	if (setsockopt(udp4_fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(xx): IP_PKTINFO invalid: %s",
 	           strerror(errno));
@@ -1090,7 +1087,7 @@ int aero_init_sockets(aeroNode *current)
 	sin.sin_family = AF_INET;
 	sin.sin_port = htons(IPPORT_OMNI);
 	sin.sin_addr.s_addr = INADDR_ANY;
-	if (bind(sockfd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+	if (bind(udp4_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(13): invalid fd: %s",
 	           strerror(errno));
@@ -1099,22 +1096,22 @@ int aero_init_sockets(aeroNode *current)
 
 	ev.events = EPOLLIN;
 	ev.data.fd = index;
-	aeroIfSock[index].sockId = sockfd;
+	aeroIfSock[index].sockId = udp4_fd;
 	aeroIfSock[index].sockType = AERO_SOCK_UDP4;
 	aeroIfSock[index++].ifIndex = if_nametoindex(interface->ifName);
-	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, udp4_fd, &ev) == -1) {
 	    syslog(LOG_ERR, "sock(14): epoll_ctl fail: %s", strerror(errno));
 	    return -1;
 	}
 
-	sockfd = socket(AF_INET6, SOCK_DGRAM, 0);
-	if (sockfd < 0)
+	udp6_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+	if (udp6_fd < 0)
 	{
 	    syslog(LOG_ERR, "sock(15): invalid fd: %s", strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
+	if (setsockopt(udp6_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "socket(16): SO_REUSEADDR invalid: %s",
 	           strerror(errno));
@@ -1122,7 +1119,7 @@ int aero_init_sockets(aeroNode *current)
 	}
 
 #ifdef AERO_NOTYET
-	if (setsockopt(sockfd, IPPROTO_IPV6, IPV6_HDRINCL, &on, sizeof(on)) < 0)
+	if (setsockopt(udp6_fd, IPPROTO_IPV6, IPV6_HDRINCL, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(xx): IPV6_HDRINCL invalid: %s",
 	           strerror(errno));
@@ -1130,14 +1127,14 @@ int aero_init_sockets(aeroNode *current)
 	}
 #endif
 
-	if (setsockopt(sockfd, IPPROTO_IPV6, IP_PKTINFO, &on, sizeof(on)) < 0)
+	if (setsockopt(udp6_fd, IPPROTO_IPV6, IP_PKTINFO, &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(17): IP_PKTINFO invalid: %s",
 	           strerror(errno));
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, IPPROTO_IPV6, IPV6_RECVPKTINFO,
+	if (setsockopt(udp6_fd, IPPROTO_IPV6, IPV6_RECVPKTINFO,
 	               &on, sizeof(on)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(18): IPV6_RECVPKTINFO invalid: %s",
@@ -1145,14 +1142,14 @@ int aero_init_sockets(aeroNode *current)
 	    return -1;
 	}
 
-	if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
+	if (setsockopt(udp6_fd, SOL_SOCKET, SO_BINDTODEVICE, interface->ifName,
 		       strlen(interface->ifName))) {
 	    syslog(LOG_ERR, "sock(19), bind failed: %s", strerror(errno));
 	    return -1;
 	}
 
 #ifdef AERO_NOTYET
-	if (setsockopt(sockfd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) < 0)
+	if (setsockopt(udp6_fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(xx): IPV6_V6ONLY invalid: %s",
 	           strerror(errno));
@@ -1164,7 +1161,7 @@ int aero_init_sockets(aeroNode *current)
 	sin6.sin6_flowinfo = 0;
 	sin6.sin6_port = htons(IPPORT_OMNI);
 	sin6.sin6_addr = in6addr_any;
-	if (bind(sockfd, (struct sockaddr *)&sin6, sizeof(sin6)) < 0)
+	if (bind(udp6_fd, (struct sockaddr *)&sin6, sizeof(sin6)) < 0)
 	{
 	    syslog(LOG_ERR, "sock(20): invalid fd: %s", strerror(errno));
 	    return -1;
@@ -1172,10 +1169,10 @@ int aero_init_sockets(aeroNode *current)
 
 	ev.events = EPOLLIN;
 	ev.data.fd = index;
-	aeroIfSock[index].sockId = sockfd;
+	aeroIfSock[index].sockId = udp6_fd;
 	aeroIfSock[index].sockType = AERO_SOCK_UDP6;
 	aeroIfSock[index++].ifIndex = if_nametoindex(interface->ifName);
-	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
+	if (epoll_ctl(epollfd, EPOLL_CTL_ADD, udp6_fd, &ev) == -1) {
 	    syslog(LOG_ERR, "sock(21): epoll_ctl fail: %s", strerror(errno));
 	    return -1;
 	}
@@ -1575,17 +1572,9 @@ int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     om6->ip6_flow |= htonl(0x0ff00000);
 
     /* Send out with UDP/IPv4 encapsulation */
-    /* XXX - need multilink decision for b interface */
-    struct aeroIfSock *b;
-    int i = 0;
-    while ((b = &aeroIfSock[i++]) &&
-	   (b->sockType != AERO_SOCK_UDP4));
-
-    if (b) {
 syslog(LOG_INFO, "aero_omni_send_ns (4)");
-	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
-		0, (struct sockaddr *)&lldst, sizeof(lldst));
-    }
+    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
+	    0, (struct sockaddr *)&lldst, sizeof(lldst));
 
     rte_pktmbuf_free(m);
     return 0;
@@ -1729,16 +1718,8 @@ int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     om6->ip6_flow |= htonl(0x0ff00000);
 
     /* Send out with UDP/IPv4 encapsulation */
-    /* XXX - need multilink decision for b interface */
-    struct aeroIfSock *b;
-    int i = 0;
-    while ((b = &aeroIfSock[i++]) &&
-	   (b->sockType != AERO_SOCK_UDP4));
-
-    if (b) {
-	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
-		0, (struct sockaddr *)&lldst, sizeof(lldst));
-    }
+    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
+	    0, (struct sockaddr *)&lldst, sizeof(lldst));
 
     rte_pktmbuf_free(m);
     return 0;
@@ -1751,23 +1732,12 @@ int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
 			struct ip6_hdr *om6, struct aeroNCE *nbr,
 			struct sockaddr_in *lldst)
 {
-    struct aeroIfSock *b;
     uint16_t ehlen;
     struct rte_mbuf *m_table[64];;
     uint32_t i, j, id, mfs, nfrags;
     struct mmsghdr mmsg[24];
     struct iovec mvec[24][8];
     struct ip6_frag *fh;
-
-    /* Send out with UDP/IPv4 encapsulation */
-    /* XXX - need multilink decision for b interface */
-    i = 0;
-    while ((b = &aeroIfSock[i++]) && (b->sockType != AERO_SOCK_UDP4));
-
-    if (!b) {
-	syslog(LOG_INFO, "aero_client: socket not found");
-	return 0;
-    }
 
     /* leave room for likely L2 encapsulations */
     if (nbr) {
@@ -1870,7 +1840,8 @@ int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
 	mmsg[i].msg_hdr.msg_iovlen = j;
     }
 
-    sendmmsg (b->sockId, mmsg, nfrags, 0);
+    /* Send out with UDP/IPv4 encapsulation */
+    sendmmsg (udp4_fd, mmsg, nfrags, 0);
 
     for (j = 0; (nfrags > 1 && nfrags > j); j++)
 	rte_pktmbuf_free(m_table[j]);
@@ -1970,6 +1941,7 @@ int aero_omni_nd (struct rte_mbuf *m, struct ip6_hdr *ip6,
 	if (ns && nbr && nbr->manet) {
 	    const uint8_t flags_byte = 0x80 | 0x40 | 0x20;
     	    uint32_t flags_field = (uint32_t)flags_byte << 24;
+	    uint16_t mslen;
 
 	    /* only respond to ns */
 	    if (!ns) return 0;
@@ -1990,18 +1962,10 @@ int aero_omni_nd (struct rte_mbuf *m, struct ip6_hdr *ip6,
 				(void *)na, ntohs(ip6->ip6_plen));
 	    icmp6->icmp6_cksum = cs;
 
-	    /* Send to OMNI interface */
-	    /* this needs a better way to determine b interface */
-	    struct aeroIfSock *b;
-	    int mslen, i = 0;
-	    while ((b = &aeroIfSock[i++]) &&
-		(b->sockType != AERO_SOCK_OMNI));
-
-	    if (!b)
-		return 0;
-
 	    mslen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
-	    if (write (b->sockId, (void *)ip6, mslen) < 0)
+
+	    /* Send to OMNI interface */
+	    if (write (omni_fd, (void *)ip6, mslen) < 0)
 		syslog(LOG_INFO, "OMNI: bad write (1)");
 
 	    return 0; /* done with this ND message */
@@ -2829,7 +2793,7 @@ void aero_client_maint(int signum)
     /* dump (then monitor) MANET routing table when it becomes available */
     if (!aero_rtable_init) {
 	if (!(system ("ip -6 ro sh table 100"))) {
-	    aero_dump_routes(aero_rtable_sk);
+	    aero_dump_routes(rtnl_fd);
 	    aero_rtable_init = 1;
 	}
     }
@@ -2845,7 +2809,12 @@ void aero_client_maint(int signum)
 
 		/* send pending RS */
 		prl->rs.sent = now;
+syslog(LOG_ERR, "aero_client_maint: sending RS");
+#ifdef AERO_NOTYET
 		sendto (prl->rs.sid, (void *)prl->rs.om6,
+#else
+		sendto (udp4_fd, (void *)prl->rs.om6,
+#endif
 			rte_pktmbuf_pkt_len(prl->rs.m), 0,
 			(struct sockaddr *)&prl->rtr, sizeof(prl->rtr));
 	    }
@@ -2856,7 +2825,7 @@ void aero_client_maint(int signum)
 int aero_run_loop_client(int epollfd)
 {
     struct epoll_event events[10];
-    struct aeroIfSock *a, *b;
+    struct aeroIfSock *a;
     struct sockaddr_in llsrc, lldst;
     socklen_t slen = sizeof(llsrc);
     struct itimerval new_timer;
@@ -2867,7 +2836,7 @@ int aero_run_loop_client(int epollfd)
     struct iphdr *ip4;
     struct rte_mbuf *m, *mo;
     uint8_t *pkt, *ulp;
-    int n, nfds, i, len, ipv6nd, ipv6ra, ipv6rs;
+    int n, nfds, len, ipv6nd, ipv6ra, ipv6rs;
     struct ip6_frag *fh;
     uint16_t mslen, olen;
     struct omniSubHdr *om;
@@ -2923,7 +2892,7 @@ int aero_run_loop_client(int epollfd)
 	    case AERO_SOCK_OMNI:
 
 		/* aerod side of OMNI interface in promiscuous mode */
-		if ((len = read(a->sockId, pkt, MAXPKT)) <= 0) {
+		if ((len = read(omni_fd, pkt, MAXPKT)) <= 0) {
 		    syslog (LOG_INFO, "aero_client: OMNI socket read fail");
 		    goto c_next;
 		}
@@ -3076,17 +3045,7 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 		    if (ipv6nd) {
 
 			/* Send out with UDP/IPv4 encapsulation */
-		 	/* XXX - need multilink decision for b interface */
-			i = 0;
-			while ((b = &aeroIfSock[i++]) &&
-				(b->sockType != AERO_SOCK_UDP4));
-
-			if (!b) {
-			    syslog(LOG_INFO, "aero_client: socket not found");
-			    goto c_next;
-			}
-
-		    	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
+		    	sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
 				0, (struct sockaddr *)&lldst, sizeof(lldst));
 
 			/* cache RS for future iterations */
@@ -3104,7 +3063,7 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 				prl->rs.m = m;
 				prl->rs.om6 = om6;
 				gettimeofday (&prl->rs.sent, NULL);
-				prl->rs.sid = b->sockId;
+				prl->rs.sid = udp4_fd;
 				goto c_nextm;
 			     }
 			}
@@ -3249,16 +3208,8 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 		rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
 
 		/* Send to OMNI interface */
-		/* this needs a better way to determine b interface */
-		i = 0;
-		while ((b = &aeroIfSock[i++]) &&
-		       (b->sockType != AERO_SOCK_OMNI));
-
-		if (!b)
-		    goto c_next;
-
 		mslen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
-		if (write (b->sockId, (void *)ip6, mslen) < 0)
+		if (write (omni_fd, (void *)ip6, mslen) < 0)
 		    syslog(LOG_INFO, "OMNI: bad write (2)");
 
 		/* Post-process RA OMNI option; send DHCPv6 messages */
@@ -3447,7 +3398,7 @@ void aero_proxy_maint(int signum)
 int aero_run_loop_proxy(int epollfd)
 {
     struct epoll_event events[10];
-    struct aeroIfSock *a, *b;
+    struct aeroIfSock *a;
     struct sockaddr_in llsrc, lldst;
     socklen_t slen = sizeof(llsrc);
     struct itimerval new_timer;
@@ -3462,7 +3413,7 @@ int aero_run_loop_proxy(int epollfd)
 #endif
     uint8_t *pkt, *ulp;
     uint8_t proto;
-    int n, nfds, i, len, ipv6nd, ipv6nd_ra;
+    int n, nfds, len, ipv6nd, ipv6nd_ra;
     uint32_t index;
     struct sigaction sa = {
 	.sa_handler = aero_proxy_maint,
@@ -3514,7 +3465,7 @@ int aero_run_loop_proxy(int epollfd)
 	    case AERO_SOCK_OMNI:
 
 		/* aerod side of OMNI interface in promiscuous mode */
-		if ((len = read(a->sockId, pkt, MAXPKT)) <= 0) {
+		if ((len = read(omni_fd, pkt, MAXPKT)) <= 0) {
 		    syslog (LOG_INFO, "aero_proxy: OMNI socket read fail");
 		    goto p_next;
 		}
@@ -3623,17 +3574,6 @@ int aero_run_loop_proxy(int epollfd)
 			    om6->ip6_flow &= htonl(0xfdffffff);
 		    }
 
-		    /* Send out with UDP/IPv4 encapsulation */
-		    /* this needs a better way to determine b interface */
-		    i = 0;
-		    while ((b = &aeroIfSock[i++]) &&
-			   (b->sockType != AERO_SOCK_UDP4));
-
-		    if (!b) {
-		    	syslog (LOG_INFO, "aero_proxy: socket not found");
-			goto p_next;
-		    }
-
 		    /*
 		     * schedule RA for transmission after short delay
 		     * to await DHCPv6 results
@@ -3651,7 +3591,7 @@ int aero_run_loop_proxy(int epollfd)
 			nbr->ra.ip6 = ip6;
 			nbr->ra.base =
 				(void *)(ip6 + 1) + ntohs(ip6->ip6_plen);
-			nbr->ra.sid = b->sockId;
+			nbr->ra.sid = udp4_fd;
 			goto p_nextm;
 		    }
 
@@ -3660,7 +3600,7 @@ int aero_run_loop_proxy(int epollfd)
 		     * so that the DSCP and ECN can be set from the OMNI
 		     * IPv6 header into the L2 IP encapsulation header.
 		     */
-		    sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m), 0,
+		    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m), 0,
 			    (struct sockaddr *)&lldst, sizeof(lldst));
 		    goto p_next;
 		}
@@ -3732,17 +3672,8 @@ int aero_run_loop_proxy(int epollfd)
 			rte_pktmbuf_pkt_len(m) -= sizeof (*om6);
 
 			/* Send to OMNI interface */
-			i = 0;
-			while ((b = &aeroIfSock[i++]) &&
-			       (b->sockType != AERO_SOCK_OMNI));
-
-			if (!b) {
-		    	    syslog (LOG_INFO, "aero_proxy: omni sock");
-			    goto p_next;
-			}
-
 			ndlen = sizeof(*ip6) + ntohs(ip6->ip6_plen);
-			if (write (b->sockId, (void *)ip6, ndlen) < 0)
+			if (write (omni_fd, (void *)ip6, ndlen) < 0)
 			    syslog(LOG_INFO, "OMNI: bad write (3)");
 
 			/* Post-process RS OMNI option; send DHCPv6 messages */
@@ -3794,7 +3725,7 @@ int aero_run_loop_proxy(int epollfd)
 #endif
 				    rte_pktmbuf_pkt_len(m) = sizeof(*ip6) +
 					sizeof(*uh) + dlen;
-				    if (write (b->sockId, (void *)ip6,
+				    if (write (omni_fd, (void *)ip6,
 					rte_pktmbuf_pkt_len(m)) < 0)
 					syslog(LOG_INFO, "OMNI: bad write (4)");
 				    break;
