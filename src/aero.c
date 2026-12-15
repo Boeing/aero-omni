@@ -1454,7 +1454,7 @@ int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     memcpy((void *)ip6, (void *)oip6, len);
     
     ip6->ip6_nxt = IPPROTO_ICMPV6;
-    ip6->ip6_plen = sizeof *ns;
+    ip6->ip6_plen = htons(sizeof *ns);
     ip6->ip6_hops = 255;
     ip6->ip6_src = omni_mla;
     icmp6->icmp6_type = ND_NEIGHBOR_SOLICIT;
@@ -1575,11 +1575,8 @@ int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     om6->ip6_flow |= htonl(0x0ff00000);
 
     /* Send out with UDP/IPv4 encapsulation */
-    int sret = sendto (sk, (void *)om6, rte_pktmbuf_pkt_len(m),
+    sendto (sk, (void *)om6, rte_pktmbuf_pkt_len(m),
 	    0, (struct sockaddr *)lldst, sizeof(*lldst));
-
-syslog(LOG_INFO, "aero_omni_send_ns: %d bytes sent, error: %m",
-	rte_pktmbuf_pkt_len(m));
 
     rte_pktmbuf_free(m);
     return 0;
@@ -1615,13 +1612,16 @@ int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     /* copy ip6/ns from subject packet */
     memcpy((void *)ip6, (void *)oip6, len);
 
-    ip6->ip6_plen = sizeof(*na);
+    ip6->ip6_plen = htons(sizeof(*na));
     ip6->ip6_dst = ip6->ip6_src;
     ip6->ip6_src = omni_mla;
     icmp6->icmp6_type = ND_NEIGHBOR_ADVERT;
     icmp6->icmp6_code = 0;
     icmp6->icmp6_cksum = 0; /* will send with 0 cksum */
     na->nd_na_flags_reserved = htonl(flags_field >> 0);
+
+    rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) =
+	sizeof (*ip6) + sizeof (*na);
 
     base = ((uint8_t *)(ip6 + 1) + ntohs(ip6->ip6_plen));
     om = (struct omniSubHdr *)base;
@@ -1724,7 +1724,7 @@ int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
 
     /* Send out with UDP/IPv4 encapsulation */
     sendto (sk, (void *)om6, rte_pktmbuf_pkt_len(m),
-	    0, (struct sockaddr *)&lldst, sizeof(lldst));
+	    0, (struct sockaddr *)lldst, sizeof(*lldst));
 
     rte_pktmbuf_free(m);
     return 0;
@@ -1839,8 +1839,8 @@ int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
 	    return 0;
 	}
 
-	mmsg[i].msg_hdr.msg_name = (void *)&lldst;
-	mmsg[i].msg_hdr.msg_namelen = sizeof(lldst);
+	mmsg[i].msg_hdr.msg_name = (void *)lldst;
+	mmsg[i].msg_hdr.msg_namelen = sizeof(*lldst);
 	mmsg[i].msg_hdr.msg_iov = mvec[i];
 	mmsg[i].msg_hdr.msg_iovlen = j;
     }
@@ -2824,7 +2824,6 @@ void aero_client_maint(int signum)
 
 		/* send pending RS */
 		prl->rs.sent = now;
-syslog(LOG_ERR, "aero_client_maint: sending RS");
 		sendto (prl->rs.sid, (void *)prl->rs.om6,
 			rte_pktmbuf_pkt_len(prl->rs.m), 0,
 			(struct sockaddr *)&prl->rtr, sizeof(prl->rtr));
@@ -2916,8 +2915,6 @@ int aero_run_loop_client(int epollfd)
 		    goto c_next;
 		}
 
- syslog(LOG_INFO, "aero_client: OMNI read %d, sk %d", len, b->sockId);
-
 		rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) = len;
 
 		ip4 = (struct iphdr *)pkt;
@@ -3002,7 +2999,6 @@ int aero_run_loop_client(int epollfd)
 			    nbr->m = m;
 
 			    /* send NS */
- syslog(LOG_INFO, "aero_run_loop_client: send_ns (1) %d", b->sockId);
 			    aero_omni_send_ns (ip6, &lldst, &omdst, b->sockId);
 
 			    /* service next packet */
@@ -3017,7 +3013,6 @@ int aero_run_loop_client(int epollfd)
 			    nbr->m = m;
 
 			    /* send NS, subject to rate limiting */
- syslog(LOG_INFO, "aero_run_loop_client: send_ns (2) %d", b->sockId);
 			    aero_omni_send_ns (ip6, &lldst, &omdst, b->sockId);
 
 			    /* service next packet */
