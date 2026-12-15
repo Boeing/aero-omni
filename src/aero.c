@@ -1429,7 +1429,7 @@ void aero_dhcpv6_srvrep(struct aeroDHCPv6Msg *dhc,  uint16_t len,
  * Send an NS based on unicast IPv6 
  */
 int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
-		       struct in6_addr *omdst)
+		       struct in6_addr *omdst, int sk)
 {
 
     struct nd_neighbor_solicit *ns;
@@ -1471,6 +1471,9 @@ int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     ip6->ip6_dst.s6_addr[13] = ns->nd_ns_target.s6_addr[13];
     ip6->ip6_dst.s6_addr[14] = ns->nd_ns_target.s6_addr[14];
     ip6->ip6_dst.s6_addr[15] = ns->nd_ns_target.s6_addr[15];
+
+    rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) =
+	sizeof (*ip6) + sizeof (*ns);
 
     base = ((uint8_t *)(ip6 + 1) + ntohs(ip6->ip6_plen));
     om = (struct omniSubHdr *)base;
@@ -1572,9 +1575,11 @@ int aero_omni_send_ns (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     om6->ip6_flow |= htonl(0x0ff00000);
 
     /* Send out with UDP/IPv4 encapsulation */
-syslog(LOG_INFO, "aero_omni_send_ns (4)");
-    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
-	    0, (struct sockaddr *)&lldst, sizeof(lldst));
+    int sret = sendto (sk, (void *)om6, rte_pktmbuf_pkt_len(m),
+	    0, (struct sockaddr *)lldst, sizeof(*lldst));
+
+syslog(LOG_INFO, "aero_omni_send_ns: %d bytes sent, error: %m",
+	rte_pktmbuf_pkt_len(m));
 
     rte_pktmbuf_free(m);
     return 0;
@@ -1584,7 +1589,7 @@ syslog(LOG_INFO, "aero_omni_send_ns (4)");
  * Send an NA based on soliciting NS
  */
 int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
-		       struct in6_addr *omdst)
+		       struct in6_addr *omdst, int sk)
 {
 
     struct nd_neighbor_advert *na;
@@ -1718,7 +1723,7 @@ int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
     om6->ip6_flow |= htonl(0x0ff00000);
 
     /* Send out with UDP/IPv4 encapsulation */
-    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m),
+    sendto (sk, (void *)om6, rte_pktmbuf_pkt_len(m),
 	    0, (struct sockaddr *)&lldst, sizeof(lldst));
 
     rte_pktmbuf_free(m);
@@ -1730,7 +1735,7 @@ int aero_omni_send_na (struct ip6_hdr *oip6, struct sockaddr_in *lldst,
  */
 int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
 			struct ip6_hdr *om6, struct aeroNCE *nbr,
-			struct sockaddr_in *lldst)
+			struct sockaddr_in *lldst, int sk)
 {
     uint16_t ehlen;
     struct rte_mbuf *m_table[64];;
@@ -1841,7 +1846,7 @@ int aero_omni_send_pkt (struct rte_mbuf *m, struct ip6_hdr *ip6,
     }
 
     /* Send out with UDP/IPv4 encapsulation */
-    sendmmsg (udp4_fd, mmsg, nfrags, 0);
+    sendmmsg (sk, mmsg, nfrags, 0);
 
     for (j = 0; (nfrags > 1 && nfrags > j); j++)
 	rte_pktmbuf_free(m_table[j]);
@@ -2155,6 +2160,16 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
     struct aeroNCE *nbr2;
     struct omniTrail *tr;
     uint16_t tlen, xlen;
+    struct aeroIfSock *b;
+    int i = 0;
+
+    while ((b = &aeroIfSock[i++]) &&
+	   (b->sockType != AERO_SOCK_UDP4));
+
+    if (!b) {
+	syslog(LOG_INFO, "aero_link_nd_client: socket not found");
+	return 0;
+    }
 
     *n = nbr;
 
@@ -2354,7 +2369,7 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 	    memcpy (&nbr->lldst, llsrc, sizeof(*llsrc));
 
 	    /* return NA */
-	    aero_omni_send_na (ip6, llsrc, &om6->ip6_src);
+	    aero_omni_send_na (ip6, llsrc, &om6->ip6_src, b->sockId);
 	    
 	    *n = nbr;
 	    return 0;
@@ -2437,7 +2452,7 @@ int aero_link_nd_client (struct rte_mbuf *m, struct ip6_hdr *om6,
 		om6->ip6_dst = nbr->ip6_mla; om6->ip6_src = omni_mla;
 		om6->ip6_nxt = IPPROTO_IPV6;
 
-		aero_omni_send_pkt (m2, oip6, om6, nbr, llsrc);
+		aero_omni_send_pkt (m2, oip6, om6, nbr, llsrc, b->sockId);
 		rte_pktmbuf_free(m2);
 	    }
 
@@ -2810,11 +2825,7 @@ void aero_client_maint(int signum)
 		/* send pending RS */
 		prl->rs.sent = now;
 syslog(LOG_ERR, "aero_client_maint: sending RS");
-#ifdef AERO_NOTYET
 		sendto (prl->rs.sid, (void *)prl->rs.om6,
-#else
-		sendto (udp4_fd, (void *)prl->rs.om6,
-#endif
 			rte_pktmbuf_pkt_len(prl->rs.m), 0,
 			(struct sockaddr *)&prl->rtr, sizeof(prl->rtr));
 	    }
@@ -2891,11 +2902,21 @@ int aero_run_loop_client(int epollfd)
 	    switch (a->sockType) {
 	    case AERO_SOCK_OMNI:
 
-		/* aerod side of OMNI interface in promiscuous mode */
+		/* OMNI interface receive */
 		if ((len = read(omni_fd, pkt, MAXPKT)) <= 0) {
 		    syslog (LOG_INFO, "aero_client: OMNI socket read fail");
 		    goto c_next;
 		}
+		i = 0;
+		while ((b = &aeroIfSock[i++]) &&
+		       (b->sockType != AERO_SOCK_UDP4));
+
+		if (!b) {
+		    syslog(LOG_INFO, "aero_run_loop_client: socket not found");
+		    goto c_next;
+		}
+
+ syslog(LOG_INFO, "aero_client: OMNI read %d, sk %d", len, b->sockId);
 
 		rte_pktmbuf_pkt_len(m) = rte_pktmbuf_data_len(m) = len;
 
@@ -2981,8 +3002,8 @@ int aero_run_loop_client(int epollfd)
 			    nbr->m = m;
 
 			    /* send NS */
-syslog(LOG_INFO, "aero_omni_send_ns (0.1)");
-			    aero_omni_send_ns (ip6, &lldst, &omdst);
+ syslog(LOG_INFO, "aero_run_loop_client: send_ns (1) %d", b->sockId);
+			    aero_omni_send_ns (ip6, &lldst, &omdst, b->sockId);
 
 			    /* service next packet */
 			    goto c_nextm;
@@ -2996,8 +3017,8 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.1)");
 			    nbr->m = m;
 
 			    /* send NS, subject to rate limiting */
-syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
-			    aero_omni_send_ns (ip6, &lldst, &omdst);
+ syslog(LOG_INFO, "aero_run_loop_client: send_ns (2) %d", b->sockId);
+			    aero_omni_send_ns (ip6, &lldst, &omdst, b->sockId);
 
 			    /* service next packet */
 			    goto c_nextm;
@@ -3040,21 +3061,6 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 		     */
 		    if (ipv6nd) {
 
-			/*
-			 * XXX - there is some kind of bug with specifying
-			 * the sending sockId. It should just be "udp4_fd"
-			 * always, but plugging in that value doesn't seem
-			 * to work. Need to debug.
-			 */
-			i = 0;
-			while ((b = &aeroIfSock[i++]) &&
-				(b->sockType != AERO_SOCK_UDP4));
-
-			if (!b) {
-			    syslog(LOG_INFO, "aero_client: socket not found");
-			    goto c_next;
-			}
-
 			/* Send out with UDP/IPv4 encapsulation */
 		    	sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m),
 				0, (struct sockaddr *)&lldst, sizeof(lldst));
@@ -3082,7 +3088,7 @@ syslog(LOG_INFO, "aero_omni_send_ns (0.2)");
 		    }
 
 		    /* send data packet */
-		    aero_omni_send_pkt (m, ip6, om6, nbr, &lldst);
+		    aero_omni_send_pkt (m, ip6, om6, nbr, &lldst, b->sockId);
 
 		    /* will free m */
 		    goto c_next;
@@ -3409,7 +3415,7 @@ void aero_proxy_maint(int signum)
 int aero_run_loop_proxy(int epollfd)
 {
     struct epoll_event events[10];
-    struct aeroIfSock *a;
+    struct aeroIfSock *a, *b;
     struct sockaddr_in llsrc, lldst;
     socklen_t slen = sizeof(llsrc);
     struct itimerval new_timer;
@@ -3585,6 +3591,15 @@ int aero_run_loop_proxy(int epollfd)
 			    om6->ip6_flow &= htonl(0xfdffffff);
 		    }
 
+		    int i = 0;
+		    while ((b = &aeroIfSock[i++]) &&
+			   (b->sockType != AERO_SOCK_UDP4));
+
+		    if (!b) {
+			syslog(LOG_INFO, "aero_run_loop_proxy: socket not found");
+			goto p_next;
+		    }
+
 		    /*
 		     * schedule RA for transmission after short delay
 		     * to await DHCPv6 results
@@ -3602,7 +3617,7 @@ int aero_run_loop_proxy(int epollfd)
 			nbr->ra.ip6 = ip6;
 			nbr->ra.base =
 				(void *)(ip6 + 1) + ntohs(ip6->ip6_plen);
-			nbr->ra.sid = udp4_fd;
+			nbr->ra.sid = b->sockId;
 			goto p_nextm;
 		    }
 
@@ -3611,7 +3626,7 @@ int aero_run_loop_proxy(int epollfd)
 		     * so that the DSCP and ECN can be set from the OMNI
 		     * IPv6 header into the L2 IP encapsulation header.
 		     */
-		    sendto (udp4_fd, (void *)om6, rte_pktmbuf_pkt_len(m), 0,
+		    sendto (b->sockId, (void *)om6, rte_pktmbuf_pkt_len(m), 0,
 			    (struct sockaddr *)&lldst, sizeof(lldst));
 		    goto p_next;
 		}

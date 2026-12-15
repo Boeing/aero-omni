@@ -538,6 +538,8 @@ int main(int argc, char **argv)
 		exit (0);
 	}
 
+syslog(LOG_INFO, "AEROD: init sockets");
+
 	if ((epollfd = aero_init_sockets(paramList->head)) < 0) {
 		syslog(LOG_INFO, "AEROD: sockets NOT created");
 		delete_omni_interface();
