@@ -3367,7 +3367,9 @@ void aero_proxy_maint(int signum)
 			(uint8_t **)&om, ip6, pkey,
 			(uint8_t *)om - (uint8_t *)ip6);
 		} else {
+#ifdef AERO_NOTDEF
 		    syslog(LOG_INFO, "No Authentication Chosen");
+#endif
 		    tr = (struct omniTrail *)om;
 		    tr->omniLen = (olen / 8);
 		    tr->authOffset = authOffset;
