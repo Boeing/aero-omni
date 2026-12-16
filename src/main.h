@@ -25,16 +25,9 @@
  * <0 less verbose
  **/
 extern int verbose;
-
 extern int nodetype;
-extern int json_fd;
 extern int omni_fd;
-extern int udp4_fd;
-extern int udp6_fd;
-extern int ip4_fd;
-extern int ip6_fd;
-extern int eth_fd;
-extern int rtnl_fd;
+
 extern struct in6_addr omni_null;
 extern struct in6_addr omni_mla;
 extern struct in6_addr omni_gua;

@@ -106,13 +106,6 @@ struct sockaddr_in omni_rv4;
 struct sockaddr_in6 omni_rv6;
 char *iot_ifname = NULL;
 int omni_fd;
-int json_fd;
-int udp4_fd;
-int udp6_fd;
-int ip4_fd;
-int ip6_fd;
-int eth_fd;
-int rtnl_fd;
 
 static int syslog_facility = LOG_DAEMON;
 
